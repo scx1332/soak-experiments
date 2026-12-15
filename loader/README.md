@@ -1,0 +1,450 @@
+# golemdb-soak
+
+An open-ended load generator for [golemdb](https://github.com/scx1332/golemdb). It drives golemdb's
+public `Api` with an Arkiv-like workload that holds the number of entities in the database
+constant, and measures whether the database stops growing once that number is constant. It runs
+until it is stopped, writes its metrics while it runs, and can be stopped, killed and resumed.
+
+It is the open-ended sibling of golemdb's fixed-length load benchmark (`crates/bench/load`) and
+shares its record shape and ideas: deterministic values, values named by rank in queries, MDBX
+page counters for bytes written, and per-table statistics read by a child process.
+
+- [Build and run](#build-and-run)
+- [Testing another golemdb commit](#testing-another-golemdb-commit)
+- [What a block does](#what-a-block-does)
+- [Configuration](#configuration)
+- [Output files](#output-files)
+- [The growth verdict](#the-growth-verdict)
+- [Resume](#resume)
+- [Self-checks](#self-checks)
+- [Memory](#memory)
+- [Known limits](#known-limits)
+- [First results](#first-results)
+
+## Build and run
+
+golemdb needs Rust 1.97; `rust-toolchain.toml` selects it.
+
+```sh
+export PATH=$HOME/.cargo/bin:$PATH
+cd loader
+cargo build --release
+target/release/golemdb-soak soak-small.toml --db-dir /data/soak/db --out /data/soak/out
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `<config.toml>` | The configuration (see below). Required. |
+| `--db-dir <dir>` | The MDBX database directory. Required. |
+| `--out <dir>` | Where the CSV files and `summary.json` go. Required. |
+| (neither of the next two) | Start a new database; refuse if `--db-dir` already holds one. |
+| `--fresh` | Delete the database in `--db-dir` first (only `mdbx.dat` and `mdbx.lck`; any other file there is an error), and start the output files over. |
+| `--resume` | Continue the database in `--db-dir`; append to the output files. |
+| `--fail-on-growth` | Stop cleanly at the first window whose verdict is `growing`, and exit with 2. |
+
+Exit codes: 0 after a clean stop, 1 after an error or a failed self-check (the summary then has
+`"status": "failed"` and the error), 2 for `--fail-on-growth`, 130 after a second SIGINT or
+SIGTERM.
+
+**Stopping.** SIGINT (Ctrl-C) or SIGTERM finishes the current block, runs the self-checks once
+more, closes the current metrics window, writes the summary and exits with 0. The stop
+conditions in `[stop]` do the same. A second signal exits at once; the database stays
+consistent because MDBX commits are durable, so `--resume` works after it, as after SIGKILL.
+
+A progress line goes to stdout every `progress_secs`:
+
+```
+commit 4124  26.2 blk/s  live 10000/10000  backlog 0 blk 0 ent  file 0.78 GiB  in-use 0.34 GiB (36888 B/entity, at 4100)  verdict growing (in-use +0.3%, file +66.7%)  trend -138.7 MiB/Mcommit
+```
+
+`blk/s` is since the previous line; file and in-use sizes are from the last closed window.
+
+Tests: `cargo test` runs the unit tests, `tests/api_contract.rs` (the golemdb API behaviour the
+loader relies on, against the pinned golemdb) and `tests/e2e.rs`, which runs the binary on a tiny
+configuration in a temporary directory (put `TMPDIR` on a filesystem with a few hundred MB free).
+
+## Testing another golemdb commit
+
+The golemdb under test is pinned in `Cargo.toml` by `rev`, on three lines (`golemdb-api`,
+`golemdb-storage`, `golemdb-storage-mdbx`) that must name the same commit. Replace the full hash
+on all three, for example
+
+```sh
+sed -i 's/ff5bf17424521dedd0f547e2cfd30c74cb50a0e7/<new full hash>/' Cargo.toml
+cargo test && cargo build --release
+```
+
+`build.rs` reads the resolved commit from `Cargo.lock`, fails the build if the three resolve to
+different commits, and puts the commit into `summary.json` as `golemdb_rev`. `libmdbx` is pinned
+to the same exact version golemdb pins (`=0.6.6`); if a new golemdb changes its pin, cargo fails
+to resolve and the pin here needs the same change. Run `tests/api_contract.rs` first: if one of
+its tests fails, the loader's assumptions no longer hold for that commit.
+
+A database written by one golemdb commit may not open with another (golemdb rejects other
+storage formats); start such a run with `--fresh`.
+
+## What a block does
+
+One block is one golemdb branch, and the block number is the commit number (golemdb numbers
+genesis 0 and the first commit 1). Every block:
+
+1. **Begin** a branch.
+2. **Purge**, as the Arkiv host does it (golemdb `docs/arkiv-tokenomics.md`, "Block Processing"
+   and "Purge Budget"). `purge_cursor` is the oldest expiry block not fully purged. While the
+   cursor is at most the current block B and the budget (`purge_limit` entities) lasts: query the
+   committed state for `$expiresAt = cursor` with an empty projection (keys only), a limit of
+   `min(budget left, purge_page_size)` and the total; delete what it returns; if that page held the
+   whole expiry block, move the cursor to the next block and repeat, otherwise stop for this
+   block. Queries read committed state only, so each expiry block is read once per block and the
+   rest of it is read again in the next block, when the deletes are committed. With
+   `purge_offset_paging` the purge instead reads further pages of the same expiry block with
+   `offset` (the committed list does not change during the block). One difference from the
+   tokenomics text: when the budget runs out exactly at the end of an expiry block, the cursor
+   still moves past it (the doc would read the empty block again in the next block).
+3. **The loader's operations**, after the fill only, in this order: owner deletes, updates
+   (a patch rewriting every cell of the shape except `unique` ones and `$expiresAt`, as the
+   benchmark's `Generator::patch` does), extends (a patch that only moves `$expiresAt` later), then
+   creates. A target is never expired (`$expiresAt` ≤ B), never purged in this block and never
+   touched twice in a block. An extend sets `min(old + extend_by_blocks, B + longest lifetime)`;
+   an entity already at that limit is not picked.
+4. **Creates** bring the number of entities back to `target_entities`, at most `fill_rate` per
+   block during the fill and `max_creates_per_block` after it. Purged and deleted entities are
+   therefore replaced in the same block, and after the fill the database holds exactly
+   `target_entities` entities after every block, unless the cap is too low. Entities that have
+   expired but are not purged yet count: they still occupy the disk.
+5. **The state record**: one record (key `golemdb-soak loader state record`) with the loader's
+   state as `u64` fields, written in every block, like the host's `arkiv_state`.
+6. **Seal and commit.** The commit number must equal B.
+
+**Fill.** Blocks 1 to F = ⌈target / fill_rate⌉ only create. Their entities expire at F + d, where
+d is drawn from the steady state's remaining-lifetime distribution (density proportional to
+P(lifetime ≥ d)), so the steady state begins with a flat expiry profile instead of a wave. After
+the fill, a created entity expires at B + a lifetime drawn uniformly from
+`lifetime_blocks × (1 ± lifetime_spread)`.
+
+**Determinism.** Entity number n maps to a 32-byte key that looks random but inverts: the first 8
+bytes are a bijective 64-bit mix of n and the seed, the other 24 are derived from them, and a key
+decodes by inverting the mix and re-encoding. Values come from a random stream seeded by (seed,
+block number); `unique` values derive from n. Nothing else feeds the database, so the same
+configuration gives the same database at the same commit, whether the run was stopped and
+resumed or not. `tests/e2e.rs` checks this by comparing state roots.
+
+**Timers.** Generating values (between the purge and the operations) is outside every timer. A
+block's time is purge + operations + state record + seal + commit.
+
+## Configuration
+
+One TOML file; unknown keys are errors. `soak-small.toml` is a documented example. Settings that
+cannot reach a steady state (more expiries per block than `purge_limit` or `purge_page_size`, or
+more replacements than `max_creates_per_block`) print a warning at start.
+
+**Top level**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `seed` | required | Seeds keys and values. A resume must use the database's seed. |
+
+**`[database]`** (hash and limits are golemdb genesis settings: a resume must keep them)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `hash` | required | `"keccak-256"` or `"blake3"`. |
+| `limits` | required | `{ max_cell_name_len, max_str_len, max_bytes_len }`, golemdb's `CellLimits`. |
+| `max_map_size_gib` | 1024 | MDBX's maximum size: address space, not disk. |
+| `growth_step_mib` | MDBX default (16) | How much the file grows at a time. |
+| `page_size` | 4096 | MDBX page size in bytes; used only when the database is created. |
+| `pruning_window` | none | `PruningConfig::new(window)`: commits kept readable behind the head. Absent: no pruning. May change on resume. |
+
+Record limits are unlimited, `min_retention` is 0 and prices are zero: every operation runs with
+`Budget::Unlimited`, as in the benchmark.
+
+**`[population]`**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `target_entities` | required | Entities kept in the database: the main knob. May change on resume. |
+| `lifetime_blocks` | required | Mean entity lifetime in blocks. |
+| `lifetime_spread` | 0.5 | Lifetimes are uniform in `lifetime_blocks × (1 ± spread)`, so expiries do not come in waves. In [0, 1). |
+| `fill_rate` | required | Creates per block during the fill. |
+| `max_creates_per_block` | `fill_rate` | Creates per block after the fill. |
+
+**`[operations]`** (per block, after the fill; a fractional mean like 2.5 rounds up with
+probability 0.5 each block)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `updates_per_block` | 0 | Mean updates per block. |
+| `extends_per_block` | 0 | Mean extends per block. Picked among the youngest 3 × `target_entities` entity numbers, so repeatedly extended entities cannot keep the window (see [Memory](#memory)) open forever. |
+| `extend_by_blocks` | `lifetime_blocks / 2` | How far an extend moves `$expiresAt`. |
+| `deletes_per_block` | 0 | Mean owner deletes per block. |
+| `purge_limit` | 1000 | Most entities purged per block: the purge budget, counted in entities. |
+| `purge_page_size` | 100 | Limit of one purge query. golemdb caps query limits at 100 (`MAX_QUERY_LIMIT`). |
+| `purge_offset_paging` | false | Read further pages of an expiry block in the same block (see step 2 above). |
+
+**`[pacing]`**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `blocks_per_second` | 0 | At most this many blocks per second; 0 runs as fast as possible. A slow block is not caught up. |
+
+**`[stop]`** (any of them stops the run cleanly)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_commits` | none | Stop when the head reaches this commit: an absolute block number, also across resumes. |
+| `max_duration` | none | Stop after this long in this process: `"90s"`, `"30m"`, `"12h"`, `"2d"`, `"1h30m"`. |
+| `min_free_disk_gib` | 10 | Stop when the filesystem of `--db-dir` has less free space (checked before every block). |
+
+**`[metrics]`**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `window_commits` | 500 | A `windows.csv` row when the head is a multiple of this, and one for the partial window at exit. |
+| `tables_every` | 5000 | `tables.csv` rows when the head is a multiple of this (a multiple of `window_commits`), and at exit. |
+| `checks_every` | 1000 | Self-checks when the head is a multiple of this, at resume and at a clean stop. |
+| `check_samples` | 16 | Random live entities read back by each self-check. |
+| `queries_every` | 5000 | The queries when the head is a multiple of this. |
+| `query_runs` | 20 | Runs of each query; fewer if one query has taken 10 s. |
+| `progress_secs` | 30 | A progress line this often. |
+
+**`[growth]`** (see [The growth verdict](#the-growth-verdict))
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `warmup_commits` | 2 × max(`lifetime_blocks`, `pruning_window`) | Commits after the fill before windows count as steady. |
+| `baseline_windows` | 5 | Steady windows whose median is the baseline. |
+| `max_growth_percent` | 5 | Growth over the baseline that makes the verdict `growing`. |
+
+**`[shape]`**: the cells of every entity besides `$expiresAt`, which the loader sets and the shape
+must not name. Absent, it is the shape of golemdb's `scenarios/arkiv.toml`, as written out in
+`soak-small.toml`: `project`, `entityType`, `id`, `created`, `status`, `ref`, `$owner` as
+attributes and a `payload` field of 1–4 KiB for 90% of entities and 4–100 KiB for 10%.
+
+| Key (per cell, in `attributes` or `fields`) | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Cell name. |
+| `type` | required | `u64`, `str`, or `bytes` (fields only). |
+| `cardinality` | 1000 | Distinct values; ignored by `unique`. |
+| `distribution` | `uniform` | `uniform`, `zipf` (exponent 1: rank 0 is the most common) or `unique` (derived from the entity number: entity n holds rank n + 1). |
+| `len` | 32 | Bytes of a `str` or `bytes` value: a number, or weighted ranges `[{ min, max, weight }, …]` drawn uniformly. `bytes` values are random, so they do not compress. Checked against `limits`. |
+
+**`[[queries]]`**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Unique name, the `query` column of `queries.csv`. |
+| `filter` | required | `{ eq = { <attribute> = <rank> } }`, `{ expires_within = N }` (`$expiresAt` in head+1 ..= head+N) or `{ and = [ <filter>, … ] }`. A rank is a number (the value of that rank, as in the benchmark; `str` attributes need a fixed `len`) or `"random"` (drawn per run from the attribute's distribution; for `unique`, from the entity numbers in the window). |
+| `count` | false | Run `count` instead of `query`. |
+| `limit` | none | Page limit; without one golemdb returns at most 100. |
+
+## Output files
+
+All files are in `--out`, appended to on `--resume` and started over otherwise. Every CSV row is
+flushed when written, and `summary.json` is replaced atomically (written to `summary.json.tmp`,
+then renamed), so a run killed with SIGKILL leaves complete files. Nothing is kept per commit: a
+long run writes one `windows.csv` row per window, about 20 `tables.csv` rows per
+`tables_every`, one `queries.csv` row per query per `queries_every` and about 8 `checks.csv`
+rows per `checks_every`.
+
+**`windows.csv`**, one row per window of `window_commits` (the first window after a resume and
+the last at exit can be shorter):
+
+| Column | Meaning |
+| --- | --- |
+| `commit_from`, `commit_to`, `commits` | The window's commits. |
+| `unix_ms` | When the window closed. |
+| `wall_s`, `aux_s` | Wall time of the window; the part spent in self-checks and queries. |
+| `blocks_per_s` | `commits / (wall_s − aux_s)`, value generation and pacing included. |
+| `busy_s` | Sum of the blocks' times (purge, operations, seal, commit). |
+| `creates`, `updates`, `extends`, `deletes`, `purged` | Operations in the window. |
+| `purge_queries` | Purge queries in the window. |
+| `live` | Entities in the database at the end (expired but unpurged ones included). |
+| `purge_cursor` | The cursor at the end. |
+| `backlog_blocks`, `backlog_entities` | Expiry blocks up to the head not fully purged (`commit_to + 1 − purge_cursor`), and the entities in them. |
+| `window_slots` | Entity numbers the loader tracks (see [Memory](#memory)). |
+| `block_p50_ms`, `block_p99_ms`, `block_max_ms` | Block time quantiles (the smallest value at or above the quantile). |
+| `purge_p50_ms`, `purge_p99_ms`, `purge_share` | The purge's time per block, and its share of `busy_s`. |
+| `seal_p50_ms`, `seal_p99_ms`, `commit_p50_ms`, `commit_p99_ms` | `seal` and `commit` call times. |
+| `payload_bytes` | Value bytes written logically: all cells of creates and updates, 8 per extend. |
+| `file_bytes` | Size of `mdbx.dat`. |
+| `pages_allocated`, `pages_free` | MDBX pages up to the last used page number, and pages in MDBX's free list (GC). |
+| `in_use_bytes` | `(pages_allocated − pages_free) × page size`: pages holding data. |
+| `in_use_per_entity` | `in_use_bytes / live`: the number comparable between runs of different targets. |
+| `mdbx_written_bytes` | Bytes written in the window from MDBX's page counters (as golemdb's benchmark reads them). |
+| `proc_write_bytes` | `write_bytes` of `/proc/self/io` in the window. **Not reliable here**: see [Known limits](#known-limits). |
+| `rss_bytes`, `anon_bytes` | Resident memory (`VmRSS`), which includes the pages of the MDBX file mapped into the process, and its anonymous part (`RssAnon`), the loader's own memory. |
+| `in_use_growth_pct`, `file_growth_pct` | Growth over the baseline; empty before there is one. |
+| `verdict` | `warmup`, `baseline`, `ok` or `growing`. |
+
+**`tables.csv`**: `commit,table,entries,depth,pages,mib`, one row per golemdb table (MDBX's own
+statistics: leaf, branch and overflow pages), then rows without entries and depth: `allocated`
+(pages up to the last used one), `free` (the free list), `other` (meta pages, the table catalog
+and the free list's own pages), `unused` (file space grown ahead of need) and `file`. The tables
+show whether history (`CellChangeSet`, `IndexChangeSet`, `CellHistory`, `IndexHistory`) and the
+trie garbage list (`Stale`) stay bounded, i.e. whether pruning keeps up. The readings come from a
+child process (the loader re-runs itself with `--table-stats <dir>`) because the MDBX file must
+not be opened twice in one process; it runs between blocks, at every window end.
+
+**`queries.csv`**: `commit,live,query,matches,returned,runs,first_ms,p50_ms,max_ms`; matches and
+returned are medians over the runs (random values match different numbers).
+
+**`checks.csv`**: `commit,check,ok,detail,ms`, one row per check.
+
+**`summary.json`**: `status` (`running`, `stopped`, `failed`), `stop_reason`, `error`,
+`golemdb_rev`, `loader_version`, `first_started_unix_ms` (carried across resumes),
+`started_unix_ms` (this process), `updated_unix_ms`, `db_dir`, the whole `config`, `head`,
+`state_root` (of the last block this process committed, or carried from the previous summary),
+`state` (the state record: cursor, entity numbers, totals of every operation kind and of payload
+bytes), `backlog_entities`, `checks_run`, `latest_window` (the last `windows.csv` row as an
+object: rates, timings, storage), `growth` (the verdict and its state, below) and
+`trend_bytes_per_mcommit`.
+
+## The growth verdict
+
+The question the soak answers: once the number of entities is constant, does the database stop
+growing?
+
+- **Warm-up.** Windows that start before `steady_from` = fill end + `warmup_commits` are
+  `warmup`. The default warm-up, twice the longer of the mean lifetime and the pruning window,
+  lets the first generation of entities expire and history fill the window.
+- **Baseline.** The first `baseline_windows` steady windows are `baseline`; the median of their
+  in-use bytes, and separately of their file sizes, is the baseline.
+- **Verdict.** Every later window compares its in-use bytes and its file size with the baseline,
+  in percent. The verdict is `growing` when either exceeds `max_growth_percent`, otherwise `ok`.
+  It is recomputed at every window, so it can return to `ok`; `growth.max_in_use_growth_pct` and
+  `growth.max_file_growth_pct` keep the largest values seen.
+- **Trend.** A least-squares line through (commit, in-use bytes) of all steady windows, kept as
+  five running sums, gives `trend_bytes_per_mcommit`: in-use bytes gained per million commits.
+- **In-use bytes per entity** (`in_use_per_entity`) is the number to compare between runs with
+  different targets.
+
+The verdict is printed in the progress line and at exit, and is in `summary.json` and in every
+`windows.csv` row. It does not change the exit code unless `--fail-on-growth` is given.
+
+In-use and file size are both judged because they can disagree: in-use bytes flat while the file
+grows means MDBX allocates new pages while its free list grows (see [First results](#first-results)).
+
+On `--resume` the tracker continues from `summary.json` when the previous summary's `seed`,
+`database`, `population`, `operations` and `shape` equal the current ones. If they differ, it
+starts over with a warm-up from the resume point; if there is no readable summary, it starts a
+new baseline.
+
+## Resume
+
+`--resume` opens the existing database and reads the state record at the head: the block number,
+the next entity number, the oldest live entity number, the purge cursor, the number of entities,
+the fill's last block, the latest expiry block ever set, the pruning window in use and the totals.
+The record must belong to the head's block (otherwise something else committed) and its seed must
+match the configuration.
+
+The per-entity knowledge (which entities are alive and when each expires) is not saved; it is
+rebuilt from the database by reading every expiry block from the purge cursor to the latest
+expiry ever set: one `$expiresAt = e` query per block (keys only; more pages for a block with
+over 100 entities), decoding each key back to its entity number. No commit happens during the
+rebuild, so all reads see one state. The rebuild must find exactly the number of entities in the
+state record and the same oldest entity, or the resume fails. The self-checks then run once
+before the first block. A signal during the rebuild exits with 0 having written nothing.
+
+Cost: one query per expiry block in that range (about the longest lifetime plus the backlog) plus
+one per 100 entities. With 10,000 entities it took under 0.1 s; at 10 million entities it has not
+been measured.
+
+Because the per-block random streams depend only on the seed and the block number, and the
+rebuild restores exactly what a continuous run would hold, a resumed run writes the same blocks
+as one that never stopped.
+
+The pruning window may change on resume (like any `[database]` key, that starts the growth
+verdict over). Widened, the history check (below) waits until the new window has filled before
+it requires reads at `head − window` to work; narrowed, it applies at once.
+
+## Self-checks
+
+Every `checks_every` commits, at resume and at a clean stop, between blocks. A failed check is
+written to `checks.csv`, then stops the run with exit 1 and `"status": "failed"`.
+
+| Check | Must hold |
+| --- | --- |
+| `entity_count` | `count(Exists $expiresAt)` equals the loader's entity count. |
+| `is_live_term` | `count(Not(Exists $expiresAt))` is 1 (the state record): the `#is_live` term lists nothing else. |
+| `none_before_cursor` | No entity has `$expiresAt` below the purge cursor. |
+| `backlog` | `count($expiresAt in cursor..=head)` equals the expired entities the loader tracks as not yet purged. |
+| `state_record` | The state record at the head equals the loader's state. |
+| `sampled_entities` | `check_samples` random live entities read with `get` hold the tracked `$expiresAt` and the `unique` values of their entity number. |
+| `history_inside_window` | With pruning: the state record read at commit `head − window` has `block = head − window`. |
+| `history_outside_window` | With pruning: a read at `head − window − 1` fails with `CommitOutsideHistory` naming `head − window` as the earliest. |
+
+Every block also checks, at no extra cost: the purge query's total for an expiry block equals the
+entities the loader tracks there; every purged key decodes to a live entity with that expiry;
+every operation succeeds; and the commit number equals the block number. Any failure stops the
+run as a failed check does.
+
+## Memory
+
+Nothing is kept per commit; memory follows the number of entities.
+
+- **Entities**: 4 bytes per entity number in the window from the oldest live entity to the next
+  one to create: its expiry block, or 0 once it is gone. Gone entities newer than the oldest live
+  one keep their slot until the window's front passes them. In the example run the window held
+  about 2.3 slots per live entity in the steady state (3.1 at its peak, just after the fill's
+  entities began to expire), so 9–12 bytes per entity: 90–125 MB at 10 million entities.
+  Extends could keep an old entity alive and the window open; they pick only among the youngest
+  3 × target entity numbers, so every older entity expires within one longest lifetime.
+- **Expiry counts**: 4 bytes per block from the purge cursor to the latest expiry (the longest
+  lifetime plus the purge backlog), independent of the number of entities.
+- **Per window**: four timings per commit in the open window (32 bytes × `window_commits`).
+- **Per block**: the block's operations and their values until the commit.
+
+`anon_bytes` in `windows.csv` shows the loader's own memory; `rss_bytes` also counts the MDBX
+file pages mapped into the process, which grow with the file.
+
+## Known limits
+
+- **`proc_write_bytes` overcounts.** On the development machine (Linux 7.0, ext4 on md RAID0)
+  `/proc/self/io` `write_bytes` reported about 27 times what the devices received: in a 20 s run,
+  58 GB against 2.16 GB in `/proc/diskstats`, while MDBX's page counters said 2.13 GB. Use
+  `mdbx_written_bytes`. On tmpfs (`/dev/shm`) the column is 0.
+- **The purge reads at most 100 entities of one expiry block per block** (golemdb's hardcoded
+  `MAX_QUERY_LIMIT`, `crates/api/src/database.rs`), as the host's purge does. If more than about
+  100 entities expire per block, the backlog grows without bound however large `purge_limit` is;
+  the loader warns at start. `purge_offset_paging = true` removes this limit.
+- The purge budget is counted in entities, not golemdb cost units: prices are zero.
+- Updates keep `$expiresAt`; only extends move it (an Arkiv update also sets a new expiry).
+- The fill only creates; updates, extends and deletes start after it.
+- Block numbers are kept in 32 bits (4.29 × 10⁹ blocks).
+- The resume rebuild has been measured only on small databases.
+- The verdict judges the file size as well as in-use bytes. MDBX can give back only free space at
+  the end of the file, so a file that has grown usually stays large, and the verdict stays
+  `growing` against the earlier baseline.
+- Changing `target_entities`, the lifetime or the operations on resume is allowed, but restarts
+  the growth verdict (see above). Changing `hash` or `limits` fails (golemdb genesis mismatch);
+  changing `seed` is refused.
+- No export to the benchmark runner's ClickHouse yet; the CSV files are flushed per row, so they
+  can be copied while a run goes on.
+
+## First results
+
+golemdb `ff5bf17`, `soak-small.toml` (10,000 entities, mean lifetime 500 blocks, pruning window
+256, 4 KiB pages), on the development machine (12 threads, NVMe RAID0), 2026-12-15. A 3-minute
+run to commit 5,000, and an earlier identical 4-minute run to commit 6,590:
+
+- 27.6 blocks per second on disk (about 45 on tmpfs). Per block: 18 purged, 20 created, 5 updates,
+  2 extends, 2 deletes. Block time p50 31 ms, p99 85 ms; seal p50 10 ms, commit p50 18 ms; the
+  purge p50 1.2 ms, 3.4% of block time.
+- The live count stayed at 10,000 and the purge backlog at 0. All 89 self-check rows passed.
+- MDBX wrote 4.3 MB per block (confirmed by `/proc/diskstats`) for 0.2 MB of payload.
+- The loader's own memory (`anon_bytes`) stayed at 34–36 MiB.
+- **Every table stayed flat** after the warm-up (`Cell` 97 MiB, `CellChangeSet` 60 MiB,
+  `CellTrie` 61 MiB, `Stale` 6 MiB…): pruning keeps up, and in-use bytes stayed at 0.34–0.36 GiB
+  (about 36 KB per entity; trend +84 MB per million commits, within the noise of 3,400 steady
+  commits).
+- **The file did not stop growing.** MDBX's free list grew by about 120 KiB per commit, with no
+  sign of levelling off over 6,590 commits (735 MiB free next to 359 MiB in use), and the file
+  with it (0.47 → 1.10 GiB). The verdict was `growing` (file +90% at commit 5,000, +130% at 6,590)
+  while in-use bytes were flat. Controls at 3,000 commits: without the stats child, identical
+  page counts (so the loader's reader is not the cause); with every payload under 1.5 KB (inline
+  in a 4 KiB page), the free list stayed at 23 MiB and the file at 256 MiB, verdict `ok`; with
+  `page_size = 16384` the file stayed at 416 MiB from commit 1,000 on, verdict `ok`, but MDBX
+  wrote 8.4 MB per block instead of 4.3; with 65536, flat at 464 MiB and 16.5 MB per block. So
+  the growth comes from values spanning several pages: the likely mechanism is that MDBX needs a
+  contiguous run of free pages for each and, past its search limits (`rp_augment_limit`,
+  `gc_time_limit`), extends the file instead.

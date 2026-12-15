@@ -30,6 +30,8 @@ Database only comes first: its load generator and metrics exist for both engines
 
 The generator, its record shape and what it needs for open-ended runs are described in [data-generator.md](data-generator.md).
 
+The open-ended loader for golemdb is in [loader/](loader/README.md): it keeps a configurable number of entities in the database, purges expired ones each block, runs with pruning on, and reports whether the database stops growing.
+
 ## Saved metrics
 
 Every run is kept in the benchmark runner's ClickHouse tables under its engine, commit, scenario and machine. Any two runs can be compared at the same commit count: Arkiv against golemdb, or a new release against the last one after the same amount of work.

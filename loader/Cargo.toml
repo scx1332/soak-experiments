@@ -1,0 +1,36 @@
+[package]
+name = "golemdb-soak"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "Open-ended soak-test loader for golemdb: constant live entities, measures whether the database stops growing"
+
+[dependencies]
+# The golemdb under test. The three `rev`s must be equal: change them together,
+# e.g. `sed -i 's/ff5bf17424521dedd0f547e2cfd30c74cb50a0e7/<new full hash>/' Cargo.toml`.
+# build.rs fails the build if they resolve to different commits.
+golemdb-api = { git = "https://github.com/scx1332/golemdb", rev = "ff5bf17424521dedd0f547e2cfd30c74cb50a0e7" }
+golemdb-storage = { git = "https://github.com/scx1332/golemdb", rev = "ff5bf17424521dedd0f547e2cfd30c74cb50a0e7" }
+golemdb-storage-mdbx = { git = "https://github.com/scx1332/golemdb", rev = "ff5bf17424521dedd0f547e2cfd30c74cb50a0e7" }
+# Only for per-table statistics in a child process (src/space.rs). Pinned exactly
+# as golemdb pins it: a new golemdb rev that changes its pin needs the same change here.
+libmdbx = "=0.6.6"
+
+anyhow = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+rand_distr = "0.5"
+rustix = { version = "1", features = ["fs", "param", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+# golemdb hashes and encodes on every operation; unoptimized it makes the tests slow.
+[profile.dev.package."*"]
+opt-level = 2

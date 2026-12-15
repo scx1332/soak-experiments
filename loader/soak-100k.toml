@@ -1,0 +1,85 @@
+# The first soak: 100,000 entities with the Arkiv-like shape, 20 expiring per block,
+# pruning window 256, stopped after two hours. Every key is described in README.md.
+
+seed = 1
+
+[database]
+hash = "keccak-256"
+limits = { max_cell_name_len = 32, max_str_len = 64, max_bytes_len = 102400 }
+max_map_size_gib = 256
+pruning_window = 256           # commits kept readable behind the head; omit to keep all history
+
+[population]
+target_entities = 100000       # entities kept in the database
+lifetime_blocks = 5000         # mean lifetime; about 20 entities expire per block
+lifetime_spread = 0.5          # lifetimes uniform in 2500..=7500 blocks
+fill_rate = 500                # creates per block during the fill (200 blocks)
+
+[operations]
+updates_per_block = 5          # rewrite every non-unique cell, payload included
+extends_per_block = 2          # move $expiresAt later by extend_by_blocks
+deletes_per_block = 2          # owner deletes
+purge_limit = 100              # most entities the purge deletes per block
+
+[pacing]
+blocks_per_second = 0          # as fast as possible
+
+[stop]
+# max_commits = 20000
+max_duration = "2h"
+min_free_disk_gib = 300
+
+[metrics]
+window_commits = 500
+tables_every = 5000
+checks_every = 5000
+queries_every = 10000
+query_runs = 10
+
+[growth]
+# warmup_commits defaults to 2 × max(lifetime_blocks, pruning_window) = 10000
+baseline_windows = 5
+max_growth_percent = 5.0
+
+# The shape: golemdb's scenarios/arkiv.toml less $expiresAt, which the loader
+# sets. This is also the default when [shape] is left out.
+[shape]
+attributes = [
+    { name = "project", type = "str", cardinality = 50, distribution = "zipf", len = 16 },
+    { name = "entityType", type = "str", cardinality = 10, len = 12 },
+    { name = "id", type = "str", distribution = "unique", len = 36 },
+    { name = "created", type = "u64", distribution = "unique" },
+    { name = "status", type = "str", cardinality = 4, len = 8 },
+    { name = "ref", type = "str", cardinality = 10000, distribution = "zipf", len = 64 },
+    { name = "$owner", type = "str", cardinality = 10000, distribution = "zipf", len = 40 },
+]
+fields = [{ name = "payload", type = "bytes", len = [
+    { min = 1024, max = 4096, weight = 90 },
+    { min = 4096, max = 102400, weight = 10 },
+] }]
+
+[[queries]]
+name = "status, limit 10"
+filter = { eq = { status = 0 } }
+limit = 10
+
+[[queries]]
+name = "project top + status"
+filter = { and = [{ eq = { project = 0 } }, { eq = { status = 1 } }] }
+
+[[queries]]
+name = "$owner random"
+filter = { eq = { "$owner" = "random" } }
+
+[[queries]]
+name = "id random (one entity)"
+filter = { eq = { id = "random" } }
+
+[[queries]]
+name = "expiring within 100 blocks"
+filter = { expires_within = 100 }
+count = true
+
+[[queries]]
+name = "project random + expiring within 50 blocks"
+filter = { and = [{ eq = { project = "random" } }, { expires_within = 50 }] }
