@@ -28,6 +28,8 @@ Database only comes first: its load generator and metrics exist for both engines
 3. Metrics are saved as it runs: throughput, block, seal and commit times, file size, bytes written, and the benchmark's 15 queries every 50,000 commits.
 4. We close it by hand. Closing frees the machine; the metrics stay.
 
+The generator, its record shape and what it needs for open-ended runs are described in [data-generator.md](data-generator.md).
+
 ## Saved metrics
 
 Every run is kept in the benchmark runner's ClickHouse tables under its engine, commit, scenario and machine. Any two runs can be compared at the same commit count: Arkiv against golemdb, or a new release against the last one after the same amount of work.
