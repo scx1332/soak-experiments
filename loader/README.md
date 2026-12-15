@@ -19,6 +19,7 @@ page counters for bytes written, and per-table statistics read by a child proces
 - [Self-checks](#self-checks)
 - [Memory](#memory)
 - [Known limits](#known-limits)
+- [Probes](#probes)
 - [Results](#results)
 
 ## Build and run
@@ -428,6 +429,69 @@ file pages mapped into the process, which grow with the file.
 - No export to the benchmark runner's ClickHouse yet; the CSV files are flushed per row, so they
   can be copied while a run goes on.
 
+## Probes
+
+`golemdb-soak probe` runs short, targeted experiments: one workload pattern, driven through the
+public `Api` with pruning on, for a fixed number of commits, in a fresh database that is deleted
+at the end. Each probe is one small `Pattern` in `src/probe/` (`patterns.rs` for growth,
+`costs.rs` for query time); the runner (`src/probe/mod.rs`) begins a branch per commit, lets the
+pattern stage its operations, seals and commits, and reads the same per-table statistics as the
+soak (`src/space.rs`) at checkpoints.
+
+```sh
+target/release/golemdb-soak probe list
+target/release/golemdb-soak probe churn n=1000 per_block=10 --commits 20000 --out probes/churn-c20000
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `key=value` | the probe's defaults (`probe list`) | Probe parameters. An unknown key is an error. |
+| `--commits N` | per probe | Commits to run. |
+| `--every N` | commits / 40 | A checkpoint every N commits (and at commit 0 and the last). |
+| `--window N` | 64 | `PruningConfig::new(N)`. Small, so the steady state comes quickly. |
+| `--seed N` | 1 | Seeds keys; every probe's values come from fixed seeds, so runs are deterministic. |
+| `--db-dir DIR` | `/dev/shm/soak-probes/<name>` | The database. Emptied first (only MDBX files may be in it), deleted at the end. |
+| `--out PREFIX` | `probe-out/<name>-c<commits>` | Output file prefix. |
+| `--keep` | off | Keep the database. |
+| `--max-file-gib G` | 4 | Stop with an error when `mdbx.dat` grows past this. |
+| `--max-fs-used-gib G` | 12 | Stop with an error when the database's filesystem has this much in use. |
+
+The database has 4 KiB pages, Keccak-256, cell limits 64 / 64 / 4096 (name / `str` / `bytes`),
+unlimited record caps and zero prices.
+
+**Outputs.** `PREFIX.tables.csv` (as the soak's `tables.csv`, one set of rows per checkpoint),
+`PREFIX.windows.csv` (per checkpoint: operations, mean time of the pattern's block call per commit
+(operations and value generation, outside seal and commit), µs per
+operation, seal and commit p50/p99/mean, MDBX bytes written per commit, file size, allocated and
+free pages, in-use bytes, the probe's `RssAnon`), `PREFIX.measure.csv` (`commit,name,value`, from
+probes that time queries), `PREFIX.summary.txt` and `PREFIX.slopes.csv`. The summary fits a
+least-squares line through the checkpoints of the second half of the run (commit ≥ commits / 2)
+and gives, per table, entries and bytes (pages × page size) at the middle and the end and their
+slopes per commit; then the same for in-use bytes and the file, and the second half's timings.
+
+**Reading a slope.** Every commit adds one `#roots` cell that is never removed, so even empty
+blocks grow `Cell` by one row (≈ 173 B) and `CellTrie` by ≈ 0.3 rows and 0.8–1.1 KB per commit:
+compare every probe with `empty` (or with `churn`) over the same number of commits, never with
+zero. The pruner deletes in batches (at least 10,000 due rows, or after 50 commits), so the
+history tables and `Stale` move in a sawtooth; their entry slopes scatter by about ±0.3 rows per
+commit in a 10,000-commit run. A table grows for real when its slope is well above that, stays
+there when the run is twice as long, and its end value keeps rising.
+
+| Probe | Pattern |
+| --- | --- |
+| `empty` | Empty blocks: the baseline. |
+| `churn` | `n` small entities (`attrs` attributes, a `payload`-byte field); each block deletes the `per_block` oldest and creates as many. `values=` small (below `card`), `random64`, `prefix64` (60 equal bytes, then 4 random), `unique`; `names=fresh` gives every entity attribute names never used before; `hot_share=` puts that share of entities into one term `hot = 1`. |
+| `longlived` | `churn`, plus `long` entities that are never deleted, created one per block (`mode=spread`) or all in one block (`mode=bulk`). Compare the end sizes with `long=0`. |
+| `keyreuse` | `k` keys deleted and created again every block, every other block, or created and deleted in the same block. |
+| `update` | `n` entities; each block sets attribute `v` of `per_block` of them (random ones, or `targets=same`) to a new value: random 64-byte strings, increasing or decreasing `u64`, or cycling through `card` values. |
+| `hot` | One entity patched every block: the same value, two values in turn, a cell added and removed, attribute ↔ field, `u64` ↔ `str`. |
+| `spread` | `n` survivors whose record IDs lie `burn + 1` apart: `burn` throwaway records are created and deleted in the same block before each survivor (that uses up IDs and stores nothing). Each block replaces the oldest survivor. Measures the time of counting their shared term. |
+| `bigblock` | Each block creates `k` entities (`fields` byte fields, `attrs` attributes) and deletes the `k` of the block before: whether pruning's per-commit batch limits keep up. |
+| `wide` | One record of `width` cells: one cell patched per block, or the whole record replaced every block. |
+| `discard` | Each block also stages creates on a second branch and seals it, then discards it, or drops the handle without discarding. |
+| `sawtooth` | Fill to `n` entities, delete them all, repeat; compare the checkpoints at the same phase. |
+| `query` | `n` entities, then eleven queries timed at every checkpoint after the fill (median of `runs`). Run it at two sizes. |
+
 ## Results
 
 golemdb `ff5bf17`, 4 KiB pages, pruning window 256, on the development machine (12 threads, NVMe
@@ -499,6 +563,37 @@ both are under 25% full, and only when a delete touches one of them).
 
 At one commit every 2 seconds, 1.4 KB per commit is about 60 MB a day and 22 GB a year. At the
 soak's 17.5 commits per second it is 2.1 GB a day.
+
+### Patterns found by the probes
+
+67 probe runs on tmpfs (see [Probes](#probes)), pruning window 64, small values. Most patterns
+came out flat against the empty-block baseline: key reuse, attribute names never seen before,
+never-seen or long-prefix values on indexed attributes, a hot entity patched every block in
+five ways, record IDs spread thinly, one term holding every entity, fill-and-empty cycles, and
+sealed-then-discarded branches. Four did not:
+
+- **Long-lived entities created among short-lived ones cost five times the space.** 1,000
+  churning entities plus one never-deleted entity per block: 9.2 KB in use per long-lived entity,
+  against 1.8 KB when the same entities are created in one block (`Cell` 3.3 KB against 0.38 KB,
+  `CellTrie` 5.9 KB against 1.4 KB). An empty record costs 5.7 KB this way. Record IDs are
+  allocated in order, so entities created together are neighbours in `Cell` and in `CellTrie`;
+  when the short-lived ones are deleted, the long-lived ones keep their pages, about 12% full.
+  The space is not reclaimed later.
+- **Some queries cost in proportion to the data, not the result.** At 10,000 / 100,000 / 300,000
+  entities: a range or `Exists` over a unique attribute 20 / 92 / 250 ms; sorting a term that
+  holds every entity, limit 10, 6 / 62 / 200 ms; `And(unique = 7, range)` returning one record
+  14 / 54 / 82 ms. A count or an empty intersection of two half-size terms took 3.7 ms at
+  300,000, and `Eq` on a unique value 2 µs at every size. Queries are not metered at this
+  commit.
+- **Blocks with more than 40,000 cell changes outrun the pruner.** The pruner deletes at most
+  40,000 rows per table per commit. With 60,002 cell changes per commit `CellChangeSet` grew by
+  exactly 20,002 rows per commit (2.0 MB of in-use space per commit) for as long as the load
+  lasted; with 32,001 it stayed flat. Not run: whether the backlog drains when the load stops.
+- **Sealed branches that are neither committed nor discarded stay in memory:** about 88 KB each
+  with 10 creates (217 MiB after 2,500 blocks). Discarding them keeps memory flat. This is the
+  host's memory, not the database file.
+
+The commands are in the probe list; each run's first log line holds its parameters.
 
 ### File growth with large payloads
 

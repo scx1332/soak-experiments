@@ -12,6 +12,7 @@ mod keys;
 mod live;
 mod metrics;
 mod population;
+mod probe;
 mod purge;
 mod queries;
 mod resume;
@@ -30,7 +31,7 @@ use anyhow::{Context, Result, bail};
 use run::{Options, Start};
 
 const USAGE: &str = "usage: golemdb-soak <config.toml> --db-dir <dir> --out <dir> \
-                     [--fresh | --resume] [--fail-on-growth]";
+                     [--fresh | --resume] [--fail-on-growth]\n       golemdb-soak probe list | <name> ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         [flag, dir] if flag == "--table-stats" => {
             space::print(Path::new(dir)).map(|()| ExitCode::SUCCESS)
         }
+        [command, rest @ ..] if command == "probe" => probe::main(rest),
         _ => parse(args).and_then(|options| run::run(&options)),
     };
     result.unwrap_or_else(|error| {
