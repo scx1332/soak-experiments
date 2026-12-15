@@ -2,8 +2,6 @@
 //! block's random stream, except `unique` ones, which derive from the entity
 //! number so that nothing about them needs saving.
 
-use std::ops::Range;
-
 use anyhow::{Result, bail};
 use golemdb_api::{Budget, CellValue, RecordKey, RecordOp, op};
 use rand::Rng;
@@ -109,15 +107,15 @@ impl Shape {
         Ok(encode(cell.ty, n, len))
     }
 
-    /// A rank drawn as entities draw their values; for `unique`, the rank of
-    /// an entity numbered in `entities`, which may since have gone.
-    pub fn random_rank(&self, name: &str, entities: Range<u64>, rng: &mut impl Rng) -> Result<u64> {
-        let cell = self.attribute(name)?;
-        Ok(match cell.distribution {
-            Distribution::Unique if entities.is_empty() => 1,
-            Distribution::Unique => rng.random_range(entities) + 1,
-            _ => cell.rank(rng),
-        })
+    /// A rank drawn as entities draw their values. Not for `unique`
+    /// attributes: their rank is an entity number plus one.
+    pub fn random_rank(&self, name: &str, rng: &mut impl Rng) -> Result<u64> {
+        Ok(self.attribute(name)?.rank(rng))
+    }
+
+    /// Whether every entity holds its own value in attribute `name`.
+    pub fn is_unique(&self, name: &str) -> Result<bool> {
+        Ok(self.attribute(name)?.distribution == Distribution::Unique)
     }
 
     /// The `unique` attributes and the values entity `n` holds in them.
@@ -245,10 +243,10 @@ mod tests {
         assert!(shape.value_at("payload", 0).is_err());
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         for _ in 0..100 {
-            assert!(shape.random_rank("project", 0..0, &mut rng).unwrap() < 50);
-            let id = shape.random_rank("id", 10..20, &mut rng).unwrap();
-            assert!((11..=20).contains(&id));
+            assert!(shape.random_rank("project", &mut rng).unwrap() < 50);
         }
+        assert!(shape.is_unique("id").unwrap());
+        assert!(!shape.is_unique("project").unwrap());
         let unique: Vec<_> = shape.unique_values(9).collect();
         assert_eq!(
             unique[0],

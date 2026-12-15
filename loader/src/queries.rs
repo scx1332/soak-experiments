@@ -1,6 +1,6 @@
 //! The configured queries, run between blocks every `queries_every` commits.
 
-use std::ops::{Bound, Range};
+use std::ops::Bound;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,6 +11,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::config::{FilterConfig, QueryConfig, Rank};
 use crate::filters::{expires_between, name};
 use crate::keys::splitmix;
+use crate::live::Live;
 use crate::shape::Shape;
 
 pub const HEADER: &str = "commit,live,query,matches,returned,runs,first_ms,p50_ms,max_ms";
@@ -44,10 +45,11 @@ impl Row {
     }
 }
 
-/// Where a query is evaluated: the head and the entity numbers that exist.
-pub struct At {
+/// Where a query is evaluated: the head and the live entities (`None` when
+/// a query is only validated).
+pub struct At<'a> {
     pub head: u64,
-    pub entities: Range<u64>,
+    pub live: Option<&'a Live>,
 }
 
 enum Op {
@@ -59,7 +61,7 @@ enum Op {
 pub fn validate(queries: &[QueryConfig], shape: &Shape) -> Result<()> {
     let at = At {
         head: 1,
-        entities: 0..1,
+        live: None,
     };
     let mut rng = ChaCha8Rng::seed_from_u64(0);
     for query in queries {
@@ -137,7 +139,12 @@ fn filter(spec: &FilterConfig, shape: &Shape, at: &At, rng: &mut ChaCha8Rng) -> 
             };
             let rank = match rank {
                 Rank::Fixed(n) => n,
-                Rank::Random(_) => shape.random_rank(attribute, at.entities.clone(), rng)?,
+                // A `unique` value is looked up for an entity that exists.
+                Rank::Random(_) if shape.is_unique(attribute)? => {
+                    let entity = at.live.and_then(|live| live.sample(rng, 0));
+                    entity.map_or(1, |n| n + 1)
+                }
+                Rank::Random(_) => shape.random_rank(attribute, rng)?,
             };
             let value = shape.value_at(attribute, rank)?;
             Filter::Eq {

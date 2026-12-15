@@ -317,10 +317,9 @@ impl Soak<'_> {
     }
 
     fn queries(&mut self) -> Result<()> {
-        let live = &self.loader.live;
         let at = At {
             head: self.loader.state.block,
-            entities: live.base()..live.next(),
+            live: Some(&self.loader.live),
         };
         let rows = queries::run(
             self.loader.db,
@@ -331,7 +330,11 @@ impl Soak<'_> {
             self.config.metrics.query_runs,
         )?;
         for row in rows {
-            writeln!(self.outputs.queries, "{}", row.csv(at.head, live.count()))?;
+            writeln!(
+                self.outputs.queries,
+                "{}",
+                row.csv(at.head, self.loader.live.count())
+            )?;
         }
         self.outputs.queries.flush()?;
         Ok(())
