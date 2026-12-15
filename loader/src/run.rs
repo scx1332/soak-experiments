@@ -415,6 +415,9 @@ impl Soak<'_> {
         if let Some(trend) = self.growth.trend_bytes_per_mcommit() {
             line += &format!("  trend {:+.1} MiB/Mcommit", trend / (1 << 20) as f64);
         }
+        if self.growth.file_max_commit > 0 {
+            line += &format!("  file last grew at {}", self.growth.file_max_commit);
+        }
         println!("{line}");
         self.progress = (Instant::now(), head);
     }

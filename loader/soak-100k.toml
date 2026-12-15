@@ -27,7 +27,7 @@ blocks_per_second = 0          # as fast as possible
 [stop]
 # max_commits = 20000
 max_duration = "2h"
-min_free_disk_gib = 300
+min_free_disk_gib = 50
 
 [metrics]
 window_commits = 500

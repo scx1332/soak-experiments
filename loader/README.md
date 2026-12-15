@@ -19,7 +19,7 @@ page counters for bytes written, and per-table statistics read by a child proces
 - [Self-checks](#self-checks)
 - [Memory](#memory)
 - [Known limits](#known-limits)
-- [First results](#first-results)
+- [Results](#results)
 
 ## Build and run
 
@@ -54,7 +54,7 @@ consistent because MDBX commits are durable, so `--resume` works after it, as af
 A progress line goes to stdout every `progress_secs`:
 
 ```
-commit 4124  26.2 blk/s  live 10000/10000  backlog 0 blk 0 ent  file 0.78 GiB  in-use 0.34 GiB (36888 B/entity, at 4100)  verdict growing (in-use +0.3%, file +66.7%)  trend -138.7 MiB/Mcommit
+commit 4124  26.2 blk/s  live 10000/10000  backlog 0 blk 0 ent  file 0.78 GiB  in-use 0.34 GiB (36888 B/entity, at 4100)  verdict growing (in-use +0.3%, file +66.7%)  trend -138.7 MiB/Mcommit  file last grew at 4100
 ```
 
 `blk/s` is since the previous line; file and in-use sizes are from the last closed window.
@@ -315,6 +315,11 @@ growing?
   `growth.max_file_growth_pct` keep the largest values seen.
 - **Trend.** A least-squares line through (commit, in-use bytes) of all steady windows, kept as
   five running sums, gives `trend_bytes_per_mcommit`: in-use bytes gained per million commits.
+- **When the file last grew.** `growth.file_max_bytes` is the largest file size seen in any
+  window, warm-up included, and `growth.file_max_commit` the commit of the window that first
+  reached it. The progress line shows it as `file last grew at`. A file that grew during the
+  baseline keeps the verdict at `growing` although it stopped long ago; this field tells the two
+  apart.
 - **In-use bytes per entity** (`in_use_per_entity`) is the number to compare between runs with
   different targets.
 
@@ -322,7 +327,7 @@ The verdict is printed in the progress line and at exit, and is in `summary.json
 `windows.csv` row. It does not change the exit code unless `--fail-on-growth` is given.
 
 In-use and file size are both judged because they can disagree: in-use bytes flat while the file
-grows means MDBX allocates new pages while its free list grows (see [First results](#first-results)).
+grows means MDBX allocates new pages while its free list grows (see [Results](#results)).
 
 On `--resume` the tracker continues from `summary.json` when the previous summary's `seed`,
 `database`, `population`, `operations` and `shape` equal the current ones. If they differ, it
@@ -346,8 +351,8 @@ state record and the same oldest entity, or the resume fails. The self-checks th
 before the first block. A signal during the rebuild exits with 0 having written nothing.
 
 Cost: one query per expiry block in that range (about the longest lifetime plus the backlog) plus
-one per 100 entities. With 10,000 entities it took under 0.1 s; at 10 million entities it has not
-been measured.
+one per 100 entities. With 10,000 entities it took under 0.1 s and with 100,000 entities
+(expiries spread over 7,500 blocks) 0.2 s; at 10 million entities it has not been measured.
 
 Because the per-block random streams depend only on the seed and the block number, and the
 rebuild restores exactly what a continuous run would hold, a resumed run writes the same blocks
@@ -411,40 +416,111 @@ file pages mapped into the process, which grow with the file.
 - Updates keep `$expiresAt`; only extends move it (an Arkiv update also sets a new expiry).
 - The fill only creates; updates, extends and deletes start after it.
 - Block numbers are kept in 32 bits (4.29 × 10⁹ blocks).
-- The resume rebuild has been measured only on small databases.
+- The resume rebuild has been measured only up to 100,000 entities.
 - The verdict judges the file size as well as in-use bytes. MDBX can give back only free space at
   the end of the file, so a file that has grown usually stays large, and the verdict stays
-  `growing` against the earlier baseline.
+  `growing` against the earlier baseline. With large payloads the file needs far longer to
+  settle than the default warm-up (27,000 commits with 100,000 entities): set `warmup_commits`
+  past that point to judge the file from a settled baseline.
 - Changing `target_entities`, the lifetime or the operations on resume is allowed, but restarts
   the growth verdict (see above). Changing `hash` or `limits` fails (golemdb genesis mismatch);
   changing `seed` is refused.
 - No export to the benchmark runner's ClickHouse yet; the CSV files are flushed per row, so they
   can be copied while a run goes on.
 
-## First results
+## Results
 
-golemdb `ff5bf17`, `soak-small.toml` (10,000 entities, mean lifetime 500 blocks, pruning window
-256, 4 KiB pages), on the development machine (12 threads, NVMe RAID0), 2026-12-15. A 3-minute
-run to commit 5,000, and an earlier identical 4-minute run to commit 6,590:
+golemdb `ff5bf17`, 4 KiB pages, pruning window 256, on the development machine (12 threads, NVMe
+RAID0), 2026-12-15.
 
-- 27.6 blocks per second on disk (about 45 on tmpfs). Per block: 18 purged, 20 created, 5 updates,
-  2 extends, 2 deletes. Block time p50 31 ms, p99 85 ms; seal p50 10 ms, commit p50 18 ms; the
-  purge p50 1.2 ms, 3.4% of block time.
-- The live count stayed at 10,000 and the purge backlog at 0. All 89 self-check rows passed.
-- MDBX wrote 4.3 MB per block (confirmed by `/proc/diskstats`) for 0.2 MB of payload.
-- The loader's own memory (`anon_bytes`) stayed at 34–36 MiB.
-- **Every table stayed flat** after the warm-up (`Cell` 97 MiB, `CellChangeSet` 60 MiB,
-  `CellTrie` 61 MiB, `Stale` 6 MiB…): pruning keeps up, and in-use bytes stayed at 0.34–0.36 GiB
-  (about 36 KB per entity; trend +84 MB per million commits, within the noise of 3,400 steady
-  commits).
-- **The file did not stop growing.** MDBX's free list grew by about 120 KiB per commit, with no
-  sign of levelling off over 6,590 commits (735 MiB free next to 359 MiB in use), and the file
-  with it (0.47 → 1.10 GiB). The verdict was `growing` (file +90% at commit 5,000, +130% at 6,590)
-  while in-use bytes were flat. Controls at 3,000 commits: without the stats child, identical
-  page counts (so the loader's reader is not the cause); with every payload under 1.5 KB (inline
-  in a 4 KiB page), the free list stayed at 23 MiB and the file at 256 MiB, verdict `ok`; with
-  `page_size = 16384` the file stayed at 416 MiB from commit 1,000 on, verdict `ok`, but MDBX
-  wrote 8.4 MB per block instead of 4.3; with 65536, flat at 464 MiB and 16.5 MB per block. So
-  the growth comes from values spanning several pages: the likely mechanism is that MDBX needs a
-  contiguous run of free pages for each and, past its search limits (`rp_augment_limit`,
-  `gc_time_limit`), extends the file instead.
+**In short:** purging and pruning keep up and the file stops growing, but the data in use grows
+by about 1.4 KB per commit however few entities there are.
+
+### 100,000 entities for two hours
+
+`soak-100k.toml`, 121,091 commits. Per block: 21 creates, 5 updates, 2 extends, 2 owner deletes
+and 18 purged; 2.54 million entities created and 2.20 million purged in total.
+
+- **Entity count:** exactly 100,000 at the end of each of the 243 windows; the purge backlog was
+  always 0. All 200 self-check rows passed (25 rounds), including history readable at
+  `head − 256` and refused one commit earlier.
+- **Speed:** 15.0 blocks per second while the file was growing and 17.5 after. Block time p50
+  45 ms, p99 174 ms; seal p50 15 ms, commit p50 26 ms; the purge p50 1.3 ms, 2.3% of block time.
+  The queries that match entities had a p50 of 0.14 to 1.2 ms. (This run's binary predates the
+  fix to the `id random` query, which looked up entities that were gone.)
+- **Writes:** MDBX wrote 1,005 GB for 24.6 GB of payload: 8.3 MB per block, 41 times the payload.
+- **File size:** it grew by 403 KiB per commit until commit 27,000 and then stayed at 12.03 GiB
+  for the remaining 94,000 commits. About 10 GiB of that is MDBX's free list, so the file is six
+  times the data in use. The verdict compares with a baseline taken at commit 13,000, while the
+  file was still growing, so it reports `file +93.5%`; see `file last grew at`.
+- **Data in use:** 1.82 GiB at commit 5,000 and 1.99 GiB at the end. From commit 10,000 on it
+  grew by 1.42 KB per commit, in a straight line. The growth is in `CellTrie`:
+
+| Table (MiB) | Commit 10,000 | Commit 60,000 | Commit 120,000 |
+| --- | ---: | ---: | ---: |
+| `Cell` | 957 | 954 | 967 |
+| `CellTrie` | 369 | 424 | 509 |
+| `IndexTrie` | 251 | 244 | 254 |
+| `IndexChangeSet` | 157 | 152 | 152 |
+| `CellChangeSet` | 64 | 64 | 60 |
+| `Index` | 30 | 33 | 35 |
+| `CellHistory` | 15 | 14 | 14 |
+| `Stale` | 9 | 9 | 9 |
+| `IndexHistory` | 6 | 6 | 6 |
+| Free list | 3,727 | 10,392 | 10,284 |
+
+The loader's own memory (`anon_bytes`) went from 46 to 52 MiB.
+
+### The growth is per commit, not per entity
+
+`soak-per-commit.toml` is a control: 1,000 entities with 256-byte payloads, so that the entities
+themselves take almost no space. It ran 177,127 commits in 20 minutes at 145 blocks per second.
+
+- The data in use went from 23 MiB at commit 5,000 to 260 MiB at the end: 1.5 KB per commit,
+  about the same rate as with 100,000 entities.
+- `Cell` gained exactly one row per commit (34,075 rows at commit 25,000, 184,075 at 175,000),
+  about 144 bytes each.
+- `CellTrie` gained 1.32 KiB per commit (33 MiB at commit 25,000, 223 MiB at 175,000).
+- Every other table, the free list and the entity count stayed flat. All self-checks passed.
+
+The row is golemdb's `#roots` cell: sealing a commit writes the previous commit's state root and
+index root into the state as a cell of the system record `#roots`, named by the commit number
+(`crates/branch/src/seal.rs`; `docs/golemdb-api.md` lists it as "one cell per earlier commit").
+Nothing removes these cells, and pruning does not apply to them: they are live state, not history.
+
+The cell itself is small. Most of the cost is how its trie rows are stored. A scan of `CellTrie`
+in the control database after the run found 80,030 rows holding 22 MB of keys and values on
+55,212 leaf pages, 226 MB: the pages are about 10% full. Rows are keyed by the commit that wrote
+them; pruning removes most rows of each commit and leaves the few still in use, here the branches
+above the `#roots` cells (67,441 of the rows), with a page almost to themselves. In the
+100,000-entity database the same scan found the leaf pages 33% full. Why MDBX does not merge
+these pages has not been established (by its source, it merges a page with a neighbour only when
+both are under 25% full, and only when a delete touches one of them).
+
+At one commit every 2 seconds, 1.4 KB per commit is about 60 MB a day and 22 GB a year. At the
+soak's 17.5 commits per second it is 2.1 GB a day.
+
+### File growth with large payloads
+
+In every run with the Arkiv-like shape the file grows well past the data in use before it stops:
+MDBX's free list grows while new pages are still taken from the end of the file.
+
+- 100,000 entities: the file stopped at 12.03 GiB with 1.9 GiB in use, at commit 27,000.
+- 10,000 entities (`soak-small.toml`, 3- and 4-minute runs): 0.34–0.36 GiB in use and tables
+  flat, with the file at 1.10 GiB and still growing by 120 KiB per commit at commit 6,590. These
+  runs ended before the file could level off.
+- Controls at 10,000 entities and 3,000 commits: with every payload under 1.5 KB (inline in a
+  4 KiB page) the free list stayed at 23 MiB and the file at 256 MiB; with `page_size = 16384`
+  the file stayed at 416 MiB from commit 1,000 on, but MDBX wrote 8.4 MB per block instead of
+  4.3; with 65536, 464 MiB and 16.5 MB per block. Without the table-statistics child the page
+  counts were identical, so the loader's reader is not the cause.
+
+So the slack comes from values spanning several pages, which need a run of adjacent free pages.
+What sets its final size (here five times the data in use) has not been established.
+
+### Other numbers from the 10,000-entity runs
+
+27.6 blocks per second on disk (about 45 on tmpfs); block time p50 31 ms, p99 85 ms; 4.3 MB
+written per block (confirmed by `/proc/diskstats`) for 0.2 MB of payload; 36 KB in use per
+entity, against 19.5 KB at 100,000 entities, because the history of the last 256 commits is a
+fixed cost.

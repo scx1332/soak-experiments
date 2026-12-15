@@ -1,0 +1,53 @@
+# A control: a tiny population with small payloads, so that anything that grows
+# per commit rather than per entity stands out.
+seed = 1
+
+[database]
+hash = "keccak-256"
+limits = { max_cell_name_len = 32, max_str_len = 64, max_bytes_len = 102400 }
+max_map_size_gib = 16
+pruning_window = 256
+
+[population]
+target_entities = 1000
+lifetime_blocks = 500
+lifetime_spread = 0.5
+fill_rate = 100
+
+[operations]
+updates_per_block = 1
+extends_per_block = 0.5
+deletes_per_block = 0.5
+purge_limit = 100
+
+[pacing]
+blocks_per_second = 0
+
+[stop]
+max_commits = 400000
+max_duration = "20m"
+min_free_disk_gib = 5
+
+[metrics]
+window_commits = 5000
+tables_every = 25000
+checks_every = 50000
+queries_every = 100000
+query_runs = 10
+
+[growth]
+baseline_windows = 5
+max_growth_percent = 5.0
+
+[shape]
+attributes = [
+    { name = "project", type = "str", cardinality = 50, distribution = "zipf", len = 16 },
+    { name = "status", type = "str", cardinality = 4, len = 8 },
+    { name = "$owner", type = "str", cardinality = 100, distribution = "zipf", len = 40 },
+]
+fields = [{ name = "payload", type = "bytes", len = 256 }]
+
+[[queries]]
+name = "status, limit 10"
+filter = { eq = { status = 0 } }
+limit = 10

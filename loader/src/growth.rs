@@ -83,6 +83,13 @@ pub struct Growth {
     pub max_file_growth_pct: f64,
     /// Steady windows so far.
     pub steady_windows: u64,
+    /// The largest file size seen in any window, warm-up included, and the
+    /// commit of the window that first reached it: the file has not grown
+    /// since that commit.
+    #[serde(default)]
+    pub file_max_bytes: u64,
+    #[serde(default)]
+    pub file_max_commit: u64,
     /// Readings of the steady windows before the baseline is set.
     pending: Vec<(f64, f64)>,
     fit: Fit,
@@ -100,6 +107,8 @@ impl Growth {
             max_in_use_growth_pct: 0.0,
             max_file_growth_pct: 0.0,
             steady_windows: 0,
+            file_max_bytes: 0,
+            file_max_commit: 0,
             pending: Vec::new(),
             fit: Fit::default(),
         }
@@ -107,6 +116,9 @@ impl Growth {
 
     /// Takes the reading at the end of the window `first..=commit`.
     pub fn observe(&mut self, first: u64, commit: u64, in_use: u64, file: u64) -> Verdict {
+        if file > self.file_max_bytes {
+            (self.file_max_bytes, self.file_max_commit) = (file, commit);
+        }
         if first < self.steady_from {
             return self.verdict;
         }
@@ -191,6 +203,12 @@ mod tests {
         assert_eq!(growth.max_in_use_growth_pct, 6.0);
         assert!((growth.max_file_growth_pct - 8.333).abs() < 0.01);
         assert_eq!(growth.steady_windows, 7);
+        // The file last grew in the window ending at 4000; warm-up windows count.
+        assert_eq!((growth.file_max_bytes, growth.file_max_commit), (130, 4000));
+        let mut early = Growth::new(1000, 3, 5.0);
+        early.observe(1, 500, 50, 60);
+        early.observe(501, 1000, 50, 60);
+        assert_eq!((early.file_max_bytes, early.file_max_commit), (60, 500));
     }
 
     #[test]
