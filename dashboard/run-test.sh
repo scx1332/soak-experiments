@@ -21,7 +21,9 @@ fi
   if [[ -n $group ]]; then echo $BASHPID > "$group/cgroup.procs" || exit 1; fi
   exec "$binary" "$config" --db-dir "$db" --out "$out" "$@"
 ) & loader=$!
+patience=600
 stop() { # at a low limit it would take minutes to stop
+  patience=20 # in a shutdown the network may be gone; a resume sends the rest
   kill $push 2>/dev/null; [[ -z $group ]] || echo max > "$group/cpu.max"; kill -TERM $loader 2>/dev/null
 }
 python3 "$(dirname "$0")/push.py" --url "$DASHBOARD_URL" --token-file "$DASHBOARD_TOKEN_FILE" \
@@ -33,5 +35,5 @@ if ! kill -0 $push 2>/dev/null; then # stopped above, before the end was sent
   python3 "$(dirname "$0")/push.py" --url "$DASHBOARD_URL" --token-file "$DASHBOARD_TOKEN_FILE" \
     --test "$test" --out "$out" & push=$!
 fi
-if [[ -e $out/summary.json ]]; then timeout 600 tail --pid=$push -f /dev/null || kill $push; else kill $push; fi
+if [[ -e $out/summary.json ]]; then timeout $patience tail --pid=$push -f /dev/null || kill $push; else kill $push; fi
 exit $code
