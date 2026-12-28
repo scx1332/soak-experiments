@@ -7,6 +7,7 @@ state. The panel is read-only and behind a login. Tests send their data to it wi
   Python standard library only. Listens on 127.0.0.1 behind nginx.
 - `push.py`: runs next to a test and sends its `trace.csv` and progress. The test does not depend
   on it: without a connection it retries, and the server tells it where to continue.
+  With `--cgroup` it also limits the test's CPU time (below).
 - `run-test.sh`: runs the loader and `push.py` together.
 
 ## Report a test
@@ -20,6 +21,34 @@ Use the same test name on every machine: runs of one test are compared with the 
 first. The settings that decide the input must be the same (see `loader/README.md`, "Reproducing a
 run"); runs of another workload are shown but not compared. The machine's name comes from its
 token. A run without data for 45 seconds is shown as silent.
+
+## Keep all machines at the pace of the slowest
+
+With `THROTTLE=1`, `run-test.sh` puts the loader in a cgroup of its own and `push.py` limits that
+cgroup's CPU time. The loader does not know about it. No root is needed once systemd has started
+the service with a delegated cgroup:
+
+```sh
+sudo systemd-run --unit=soak --uid=$USER -p Delegate=cpu -p DelegateSubgroup=control -p KillMode=mixed \
+  -p TimeoutStopSec=300 --setenv=THROTTLE=1 --setenv=DASHBOARD_URL=... --setenv=DASHBOARD_TOKEN_FILE=... \
+  $PWD/dashboard/run-test.sh <the arguments above, with absolute paths>
+```
+
+Every second the server answers how many blocks a run is ahead of the slowest one of the test.
+The slowest gets 100 % of a core (no limit); the others get the share that keeps them about 2
+blocks ahead, and 1 % from 5 blocks on (`--ahead`). Runs that ended, or sent nothing for 45
+seconds, are not waited for. Without a connection the last limit stays. Set `blocks_per_second = 0`.
+
+## History
+
+`/var/lib/soak-dashboard/metrics.sqlite` keeps, for good, a row per run (`runs`: settings, status,
+error, how far it was compared, first difference) and one per run every 10 seconds (`samples`:
+block, speed, database size, entities, CPU allowed and used in % of a core, blocks ahead). For
+runs older than the database only time and block are known.
+
+```sh
+sudo sqlite3 -readonly /var/lib/soak-dashboard/metrics.sqlite 'SELECT test, machine, status, block, same_until FROM runs'
+```
 
 ## Install
 
@@ -40,4 +69,4 @@ a change to the tokens file: `sudo systemctl restart soak-dashboard`. Senders co
 themselves.
 
 Data is in `/var/lib/soak-dashboard/<test>/<machine>@<start>/`. To remove a test, delete its
-directory and restart the service. In memory a run takes 80 bytes per block.
+directory and restart the service; its history stays in `metrics.sqlite`. In memory a run takes 80 bytes per block.

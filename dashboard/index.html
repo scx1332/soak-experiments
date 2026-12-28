@@ -193,6 +193,8 @@ function machines() {
     if (run.rate) rows.push(["Speed", `${run.rate.toFixed(1)} blocks/s`]);
     else if (run.average) rows.push(["Average speed", `${run.average.toFixed(1)} blocks/s`]);
     if (run.rate > 0 && run.target > run.block) rows.push(["Time left", `about ${duration((run.target - run.block) / run.rate)}`]);
+    if (run.cpu_limit != null && ["running", "silent"].includes(run.status)) rows.push(["CPU allowed", `${Math.round(run.cpu_limit)}% of a core`]);
+    if (run.cpu_used != null && run.status === "running") rows.push(["CPU used", `${Math.round(run.cpu_used)}%`]);
     if (run.file_bytes) rows.push(["Database size", `${(run.file_bytes / 2 ** 30).toFixed(2)} GiB`]);
     if (run.live) rows.push(["Entities", fmt.format(run.live)]);
     rows.push(["Platform", run.platform], ["golemdb version", run.golemdb.slice(0, 7)],

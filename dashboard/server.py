@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -30,6 +31,8 @@ MAX_BODY = 4 << 20
 MAX_TRACE = 4 << 30
 MAX_GAP = 100_000  # blocks a trace may skip
 STALE = 45  # seconds without data before a running test counts as silent
+METRICS_EVERY = 10  # seconds between rows of a run in metrics.sqlite
+META_EVERY = 5  # seconds between writes of a run's meta.json
 POINTS = 240  # samples kept per run for the chart
 HERE = Path(__file__).resolve().parent
 
@@ -54,6 +57,7 @@ class Run:
         self.roots = bytearray()
         self.last, self.size = -1, 0
         self.recent = []
+        self.saved = 0
         self.meta = {"summary": {}, "samples": [], "seen": 0}
         if (path := folder / "meta.json").exists():
             self.meta = json.loads(path.read_text())
@@ -111,10 +115,14 @@ class Run:
             self.size += len(text)
         now = time.time()
         self.meta["seen"] = now
+        ended = summary.get("status") != self.meta["summary"].get("status")
         if summary:
             self.meta["summary"] = summary
         if text:
             self.sample([round(now, 1), max(self.last, 0)])
+        if not ended and now - self.saved < META_EVERY:
+            return
+        self.saved = now
         tmp = self.folder / "meta.json.tmp"
         tmp.write_text(json.dumps(self.meta))
         tmp.replace(self.folder / "meta.json")
@@ -147,6 +155,10 @@ class Run:
         out["content"] = self.content.get(block, "")
         return out
 
+    def going(self):
+        running = self.meta["summary"].get("status", "running") == "running"
+        return running and time.time() - self.meta["seen"] <= STALE
+
     def view(self):
         summary, now = self.meta["summary"], time.time()
         status = summary.get("status", "running")
@@ -174,6 +186,8 @@ class Run:
             "average": self.last / elapsed if elapsed > 1 and self.last > 0 else None,
             "file_bytes": window.get("file_bytes"),
             "live": window.get("live"),
+            "cpu_limit": summary.get("cpu_limit"),
+            "cpu_used": summary.get("cpu_used"),
             "platform": self.header.get("platform", "?"),
             "golemdb": self.header.get("golemdb", "?"),
             "workload": self.header.get("workload", "?"),
@@ -244,6 +258,92 @@ class Pair:
         }
 
 
+class Metrics:
+    """The history of every run in SQLite. It is only added to: removing a
+    test's directory or changing the panel does not touch it."""
+
+    RUN = ("platform", "golemdb", "workload", "seed", "page_size", "pruning_window", "hash")
+    STATE = ("status", "stop_reason", "error", "block", "target", "seen")
+    SAMPLE = ("block", "rate", "file_bytes", "live", "cpu_limit", "cpu_used")
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY,
+                test TEXT NOT NULL, machine TEXT NOT NULL, started REAL NOT NULL,
+                platform TEXT, golemdb TEXT, workload TEXT, seed TEXT,
+                page_size TEXT, pruning_window TEXT, hash TEXT,
+                status TEXT, stop_reason TEXT, error TEXT, block INTEGER, target INTEGER, seen REAL,
+                reference TEXT, compared INTEGER, same_until INTEGER, contents_compared INTEGER,
+                first_difference INTEGER, different TEXT,
+                UNIQUE (test, machine, started)
+            );
+            CREATE TABLE IF NOT EXISTS samples (
+                run INTEGER NOT NULL REFERENCES runs (id), time REAL NOT NULL,
+                block INTEGER NOT NULL, rate REAL, file_bytes INTEGER, live INTEGER,
+                cpu_limit REAL, cpu_used REAL, ahead INTEGER,
+                PRIMARY KEY (run, time)
+            ) WITHOUT ROWID;
+        """)
+        self.due = {}
+
+    def save(self, test, view, reference):
+        """Brings the run's own row up to date."""
+        compare = view.get("compare") or {}
+        first = compare.get("first") or {}
+        differs = min(first, key=first.get) if first else None
+        row = {k: view[k] for k in ("machine", "started") + self.RUN + self.STATE}
+        row.update(
+            test=test,
+            reference=reference,
+            compared=compare.get("compared"),
+            same_until=first[differs] - 1 if first else compare.get("last"),
+            contents_compared=compare.get("contents"),
+            first_difference=first.get(differs),
+            different=differs,
+        )
+        return self.upsert(row)
+
+    def sample(self, run, test, view, ahead):
+        self.add(run, view["seen"], ahead, *(view[k] for k in self.SAMPLE))
+        self.due[test, view["id"]] = view["seen"] + METRICS_EVERY
+
+    def upsert(self, row):
+        names, keys = list(row), ("test", "machine", "started")
+        self.db.execute(
+            f"INSERT INTO runs ({', '.join(names)}) VALUES ({', '.join('?' * len(names))}) "
+            f"ON CONFLICT ({', '.join(keys)}) DO UPDATE SET "
+            + ", ".join(f"{n} = excluded.{n}" for n in names if n not in keys),
+            [plain(row[n]) for n in names],
+        )
+        where = [row[k] for k in keys]
+        return self.db.execute(
+            "SELECT id FROM runs WHERE test = ? AND machine = ? AND started = ?", where
+        ).fetchone()[0]
+
+    def add(self, run, at, ahead, *values):
+        self.db.execute(
+            "INSERT OR IGNORE INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [run, round(at, 1), *map(plain, values), ahead],
+        )
+
+    def known(self, test, run):
+        return self.db.execute(
+            "SELECT 1 FROM runs WHERE test = ? AND machine = ? AND started = ?",
+            (test, run.machine, run.started / 1000),
+        ).fetchone()
+
+
+def plain(value):
+    """Senders choose some values: only what SQLite can hold is stored."""
+    if isinstance(value, int) and not -(1 << 63) <= value < 1 << 63:
+        return None
+    return value if value is None or isinstance(value, (int, float)) else str(value)[:1000]
+
+
 class Store:
     def __init__(self, root: Path):
         self.root, self.lock = root, threading.Lock()
@@ -253,6 +353,45 @@ class Store:
                 self.tests.setdefault(folder.parent.name, {})[folder.name] = Run(folder)
             except (ValueError, OSError) as error:
                 print(f"skipping {folder}: {error}", file=sys.stderr)
+        self.metrics = Metrics(root / "metrics.sqlite")
+        # Runs from before there was a database: their chart is all that is left.
+        for test, runs in self.tests.items():
+            new = [run for run in runs.values() if not self.metrics.known(test, run)]
+            for run in new:
+                self.record(test, run)
+                row = self.metrics.known(test, run) and self.metrics.db.execute(
+                    "SELECT id FROM runs WHERE test = ? AND machine = ? AND started = ?",
+                    (test, run.machine, run.started / 1000),
+                ).fetchone()[0]
+                for at, block in run.meta["samples"]:
+                    self.metrics.add(row, at, None, block, None, None, None, None, None)
+
+    def compared(self, test):
+        """The runs in order and their views; the first is the reference."""
+        runs = sorted(self.tests[test].values(), key=lambda r: (r.started, r.machine))
+        views = [run.view() for run in runs]
+        for run, view in zip(runs[1:], views[1:]):
+            pair = self.pairs.setdefault((test, run.folder.name), Pair())
+            view["compare"] = pair.view(runs[0], run)
+        return runs, views
+
+    def record(self, test, run):
+        runs, views = self.compared(test)
+        for view in views:  # all of them: this run's blocks may complete a comparison
+            reference = None if view is views[0] else views[0]["machine"]
+            row = self.metrics.save(test, view, reference)
+            if view["id"] == run.folder.name:
+                self.metrics.sample(row, test, view, self.ahead(test, run))
+
+    def ahead(self, test, run):
+        """Blocks between this run and the slowest one still going. Runs that
+        ended, went silent or run another workload are not waited for."""
+        going = [
+            max(r.last, 0)
+            for r in self.tests[test].values()
+            if r.header.get("workload") == run.header.get("workload") and r.going()
+        ]
+        return max(run.last, 0) - min(going, default=max(run.last, 0))
 
     def ingest(self, machine, body):
         test, started, offset = (body.get(k) for k in ("test", "started", "offset"))
@@ -277,8 +416,15 @@ class Store:
                 raise Refused(409, "send from `offset`", offset=run.size)
             if run.size + len(text) > MAX_TRACE:
                 raise Refused(413, "the trace is too large")
+            before = run.meta["summary"].get("status")
             run.append(text, summary)
-            return {"offset": run.size}
+            due = self.metrics.due.get((test, name), 0)
+            if run.header and (time.time() >= due or summary.get("status", before) != before):
+                try:
+                    self.record(test, run)
+                except sqlite3.Error as error:  # the comparison goes on without it
+                    print(f"metrics: {error}", file=sys.stderr, flush=True)
+            return {"offset": run.size, "ahead": self.ahead(test, run)}
 
     def names(self):
         with self.lock:
@@ -295,16 +441,9 @@ class Store:
 
     def test(self, name):
         with self.lock:
-            runs = sorted(self.tests.get(name, {}).values(), key=lambda r: (r.started, r.machine))
-            if not runs:
+            if not self.tests.get(name):
                 raise Refused(404, "no such test")
-            reference, views = runs[0], []
-            for run in runs:
-                view = run.view()
-                if run is not reference:
-                    pair = self.pairs.setdefault((name, run.folder.name), Pair())
-                    view["compare"] = pair.view(reference, run)
-                views.append(view)
+            runs, views = self.compared(name)
             compared = [
                 (r, v["compare"]) for r, v in zip(runs[1:], views[1:]) if v["compare"]["comparable"]
             ]
