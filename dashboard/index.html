@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>golemdb long-running test</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f6f6f5; --surface: #ffffff; --line: #e4e4e2; --track: #cce3fd;
+  --text: #191919; --muted: #666666;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111111; --surface: #191919; --line: #303030; --track: #0e3d7e;
+    --text: #efefef; --muted: #9c9c9c;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 16px; }
+h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; max-width: 100%; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+#verdict { display: flex; gap: 16px; align-items: center; }
+#icon { flex: none; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; font-size: 26px; font-weight: 700; color: #fff; background: var(--muted); }
+#icon.good { background: var(--good); } #icon.bad { background: var(--critical); }
+#headline { font-size: 26px; font-weight: 650; line-height: 1.25; }
+.machines { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.machines .card { margin: 0; }
+.top { display: flex; align-items: center; gap: 8px; }
+.name { font-weight: 650; font-size: 16px; overflow-wrap: anywhere; }
+.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.status { margin-left: auto; white-space: nowrap; font-size: 13px; }
+.status b { font-weight: 700; margin-right: 4px; }
+.figure { font-size: 28px; font-weight: 650; margin-top: 8px; }
+.figure span { font-size: 14px; font-weight: 400; color: var(--muted); }
+.bar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; margin: 8px 0 12px; }
+.bar i { display: block; height: 100%; border-radius: 4px; background: var(--s1); }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 16px; margin: 0; font-size: 13px; }
+dt { color: var(--muted); } dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.match { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; margin-bottom: 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+#plot { position: relative; }
+#plot svg { display: block; width: 100%; height: 260px; }
+#plot text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; box-shadow: 0 2px 8px #0002; white-space: nowrap; }
+#tip div { display: flex; align-items: center; gap: 6px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+td { font-variant-numeric: tabular-nums; }
+code { font: 12px ui-monospace, monospace; }
+details { margin-top: 12px; font-size: 13px; } summary { cursor: pointer; color: var(--muted); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>golemdb long-running test</h1>
+    <label class="small muted" for="tests">Test</label>
+    <select id="tests"></select>
+  </header>
+  <p id="problem" class="card" role="alert" hidden></p>
+  <div id="content" hidden>
+    <section class="card" id="verdict" aria-live="polite">
+      <div id="icon" aria-hidden="true"></div>
+      <div><div id="headline"></div><div id="detail" class="muted"></div></div>
+    </section>
+    <section class="machines" id="machines" aria-label="Machines"></section>
+    <section class="card">
+      <h2>Blocks completed over time</h2>
+      <div class="legend" id="legend"></div>
+      <div id="plot"><svg role="img" aria-label="Blocks completed over time, one line per machine"></svg><div id="tip" hidden></div></div>
+      <details><summary>Show as a table</summary><div class="scroll"><table id="points"></table></div></details>
+    </section>
+    <section class="card" id="blocks-card">
+      <h2 id="blocks-title"></h2>
+      <div class="scroll"><table id="blocks"></table></div>
+      <p class="small muted">First 16 digits of each state root. The comparison uses all 64, the index root and the input of every block.</p>
+    </section>
+    <p class="small muted" id="footer"></p>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmt = new Intl.NumberFormat("en-US"), compact = new Intl.NumberFormat("en-US", { notation: "compact" });
+const COLORS = 8;
+const LABEL = { input: "input", state_root: "state root", index_root: "index root", content: "stored data" };
+let current = decodeURIComponent(location.hash.slice(1)), data = null;
+
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+  node.append(...children);
+  return node;
+}
+function svg(tag, attributes = {}, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+const color = i => i < COLORS ? `var(--s${i + 1})` : "var(--muted)";
+const dot = i => { const d = el("i", { class: "dot" }); d.style.background = color(i); return d; };
+function duration(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`;
+  return `${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
+}
+const plural = (n, word) => `${fmt.format(n)} ${word}${n === 1 ? "" : "s"}`;
+// Two runs of one machine in a test are told apart by their start time.
+function label(run) {
+  const twins = data.runs.filter(r => r.machine === run.machine);
+  return twins.length > 1 ? `${run.machine} (${new Date(run.started * 1000).toLocaleTimeString()})` : run.machine;
+}
+function firstDifference(run) {
+  const entries = Object.entries(run.compare?.first ?? {});
+  return entries.length ? entries.sort((a, b) => a[1] - b[1])[0] : null;
+}
+
+function verdict() {
+  const others = data.runs.slice(1), comparable = others.filter(r => r.compare.comparable);
+  const different = comparable.filter(firstDifference), failed = data.runs.filter(r => r.status === "failed");
+  const compared = comparable.length ? Math.min(...comparable.map(r => r.compare.last)) : 0;
+  let kind = "", icon = "…", headline, detail;
+  if (different.length) {
+    const [run, [column, block]] = different.map(r => [r, firstDifference(r)]).sort((a, b) => a[1][1] - b[1][1])[0];
+    [kind, icon] = ["bad", "✕"];
+    headline = `State differs from block ${fmt.format(block)}`;
+    detail = `${label(run)} and ${label(data.runs[0])} have a different ${LABEL[column]}. Everything before that block is the same.`;
+  } else if (failed.length) {
+    [kind, icon] = ["bad", "!"];
+    headline = `The test failed on ${failed.map(label).join(", ")}`;
+    detail = compared ? `No difference in the ${plural(compared, "block")} compared before that.` : "";
+  } else if (compared > 0) {
+    [kind, icon] = ["good", "✓"];
+    headline = `Same state in all ${plural(compared, "block")} compared`;
+    const contents = Math.min(...comparable.map(r => r.compare.contents));
+    detail = `${plural(comparable.length + 1, "machine run")} compared block by block` + (contents ? `; all stored data read back and compared ${contents === 1 ? "once" : fmt.format(contents) + " times"}.` : ".");
+  } else {
+    headline = others.length && !comparable.length ? "These runs cannot be compared" : "Waiting for a second machine";
+    detail = others.length && !comparable.length ? "They use different workload settings or seeds." : "A state can be compared once two machines have sent the same block.";
+  }
+  const skipped = others.length - comparable.length;
+  if (skipped && comparable.length) detail += ` ${plural(skipped, "run")} left out: different workload settings.`;
+  $("icon").className = kind; $("icon").textContent = icon;
+  $("headline").textContent = headline; $("detail").textContent = detail;
+  document.title = (kind === "bad" ? "✕ " : kind === "good" ? "✓ " : "") + "golemdb long-running test";
+}
+
+function status(run) {
+  const reasons = { max_commits: "Finished", max_duration: "Finished (time limit)", expected_end: "Finished", signal: "Stopped by hand", mismatch: "Stopped at a mismatch", min_free_disk: "Stopped: disk is full" };
+  const [icon, text, tone] = {
+    running: ["●", "Running", "good"],
+    silent: ["▲", `No data for ${duration(data.now - run.seen)}`, "warning"],
+    failed: ["✕", "Failed", "critical"],
+    stopped: ["■", reasons[run.stop_reason] ?? "Stopped", ["mismatch", "min_free_disk"].includes(run.stop_reason) ? "critical" : "muted"],
+  }[run.status] ?? ["?", run.status, "muted"];
+  const mark = el("b", {}, icon); mark.style.color = `var(--${tone})`;
+  return el("span", { class: "status" }, mark, text);
+}
+
+function machines() {
+  $("machines").replaceChildren(...data.runs.map((run, i) => {
+    const card = el("div", { class: "card" });
+    card.append(el("div", { class: "top" }, dot(i), el("span", { class: "name" }, label(run)), status(run)));
+    const figure = el("div", { class: "figure" }, fmt.format(run.block), el("span", {}, run.target ? ` of ${fmt.format(run.target)} blocks` : " blocks"));
+    card.append(figure);
+    if (run.target) {
+      const share = Math.min(100, 100 * run.block / run.target), fill = el("i");
+      fill.style.width = `${share}%`;
+      card.append(el("div", { class: "bar", role: "progressbar", "aria-valuenow": Math.floor(share), "aria-valuemin": 0, "aria-valuemax": 100, "aria-label": `${label(run)} progress` }, fill));
+    }
+    const rows = [];
+    if (run.rate) rows.push(["Speed", `${run.rate.toFixed(1)} blocks/s`]);
+    else if (run.average) rows.push(["Average speed", `${run.average.toFixed(1)} blocks/s`]);
+    if (run.rate > 0 && run.target > run.block) rows.push(["Time left", `about ${duration((run.target - run.block) / run.rate)}`]);
+    if (run.file_bytes) rows.push(["Database size", `${(run.file_bytes / 2 ** 30).toFixed(2)} GiB`]);
+    if (run.live) rows.push(["Entities", fmt.format(run.live)]);
+    rows.push(["Platform", run.platform], ["golemdb version", run.golemdb.slice(0, 7)],
+      ["Page size", `${run.page_size} bytes`], ["Pruning window", run.pruning_window === "none" ? "off" : `${run.pruning_window} blocks`]);
+    card.append(el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
+    let match = "Reference: the others are compared with this run";
+    if (i > 0) {
+      const difference = firstDifference(run);
+      match = !run.compare.comparable ? "Not compared: different workload settings"
+        : difference ? `✕ Differs from block ${fmt.format(difference[1])} (${LABEL[difference[0]]})`
+        : run.compare.last > 0 ? `✓ Same as the reference up to block ${fmt.format(run.compare.last)}` : "Nothing to compare yet";
+    }
+    card.append(el("div", { class: "match" }, match));
+    if (run.error) card.append(el("div", { class: "small muted" }, run.error));
+    return card;
+  }));
+}
+
+function niceStep(max, count) {
+  const raw = max / count, power = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map(m => m * power).find(s => s >= raw);
+}
+function timeStep(max, count) {
+  return [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400].find(s => max / s <= count) ?? Math.ceil(max / count / 86400) * 86400;
+}
+const tick = s => s === 0 ? "0" : s % 86400 === 0 ? `${s / 86400} d` : s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : s > 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
+function at(samples, t) {
+  if (!samples.length || t > samples.at(-1)[0] + 1e-6) return null;
+  let previous = [0, 0];
+  for (const p of samples) {
+    if (p[0] >= t) return Math.round(previous[1] + (p[1] - previous[1]) * (t - previous[0]) / (p[0] - previous[0] || 1));
+    previous = p;
+  }
+  return previous[1];
+}
+let scale = null;
+function chart() {
+  const root = $("plot").querySelector("svg"), W = $("plot").clientWidth, H = 260;
+  const m = { left: 52, right: 16, top: 12, bottom: 28 };
+  const maxT = Math.max(10, ...data.runs.map(r => r.samples.at(-1)?.[0] ?? 0)), maxB = Math.max(10, ...data.runs.map(r => r.block));
+  const yStep = niceStep(maxB, 4), top = Math.ceil(maxB / yStep) * yStep;
+  const x = t => m.left + t / maxT * (W - m.left - m.right), y = b => H - m.bottom - b / top * (H - m.top - m.bottom);
+  scale = { x, y, maxT, W, m, H };
+  root.setAttribute("viewBox", `0 0 ${W} ${H}`); root.replaceChildren();
+  for (let b = 0; b <= top; b += yStep) {
+    root.append(svg("line", { x1: m.left, x2: W - m.right, y1: y(b), y2: y(b), stroke: "var(--line)" }));
+    root.append(svg("text", { x: m.left - 8, y: y(b) + 4, "text-anchor": "end" }, top >= 10000 ? compact.format(b) : fmt.format(b)));
+  }
+  const xStep = timeStep(maxT, Math.max(2, Math.floor(W / 140)));
+  for (let t = 0; t <= maxT; t += xStep) root.append(svg("text", { x: x(t), y: H - 8, "text-anchor": t === 0 ? "start" : "middle" }, tick(t)));
+  data.runs.forEach((run, i) => {
+    if (!run.samples.length) return;
+    const points = [[0, 0], ...run.samples];
+    root.append(svg("path", { d: "M" + points.map(([t, b]) => `${x(t).toFixed(1)},${y(b).toFixed(1)}`).join("L"), fill: "none", stroke: color(i), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    const [t, b] = points.at(-1);
+    root.append(svg("circle", { cx: x(t), cy: y(b), r: 4.5, fill: color(i), stroke: "var(--surface)", "stroke-width": 2 }));
+  });
+  root.append(svg("line", { id: "cross", y1: m.top, y2: H - m.bottom, stroke: "var(--muted)", visibility: "hidden" }));
+  $("legend").hidden = data.runs.length < 2;
+  $("legend").replaceChildren(...data.runs.map((run, i) => el("span", {}, dot(i), label(run))));
+  const rows = Array.from({ length: 11 }, (_, i) => maxT * i / 10).map(t => el("tr", {}, el("td", {}, duration(t)), ...data.runs.map(r => { const b = at(r.samples, t); return el("td", {}, b === null ? "" : fmt.format(b)); })));
+  $("points").replaceChildren(el("tr", {}, el("th", {}, "Time since start"), ...data.runs.map(r => el("th", {}, label(r)))), ...rows);
+}
+$("plot").addEventListener("pointermove", event => {
+  if (!scale) return;
+  const { m, W, maxT, x } = scale, px = event.clientX - $("plot").getBoundingClientRect().left;
+  const t = Math.min(maxT, Math.max(0, (px - m.left) / (W - m.left - m.right) * maxT));
+  const cross = $("cross"); cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); cross.setAttribute("visibility", "visible");
+  const tip = $("tip"); tip.hidden = false;
+  tip.replaceChildren(el("div", { class: "muted" }, `${duration(t)} after start`), ...data.runs.map((r, i) => {
+    const b = at(r.samples, t);
+    return el("div", {}, dot(i), `${label(r)}: ${b === null ? "ended" : plural(b, "block")}`);
+  }));
+  tip.style.left = `${Math.max(0, x(t) + 12 + tip.offsetWidth > W ? x(t) - 12 - tip.offsetWidth : x(t) + 12)}px`; tip.style.top = "12px";
+});
+$("plot").addEventListener("pointerleave", () => { $("tip").hidden = true; $("cross")?.setAttribute("visibility", "hidden"); });
+
+function blocks() {
+  $("blocks-card").hidden = !data.blocks.length;
+  const bad = data.runs.some(firstDifference);
+  $("blocks-title").textContent = bad ? "State roots around the first difference" : "Latest compared blocks";
+  const head = el("tr", {}, el("th", {}, "Block"), el("th", {}, "Result"), ...data.runs.map(r => el("th", {}, label(r))));
+  const rows = data.blocks.map(({ block, runs }) => {
+    const others = runs.filter((_, i) => i > 0 && data.runs[i].compare.comparable && runs[i].state_root);
+    const same = others.every(r => ["input", "state_root", "index_root", "content"].every(c => !r[c] || !runs[0][c] || r[c] === runs[0][c]));
+    const mark = el("b", {}, same ? "✓ " : "✕ "); mark.style.color = same ? "var(--good)" : "var(--critical)";
+    return el("tr", {}, el("td", {}, fmt.format(block)), el("td", {}, others.length ? mark : "", others.length ? (same ? "same" : "different") : "not compared"),
+      ...runs.map(r => el("td", {}, el("code", {}, r.state_root ? r.state_root.slice(0, 16) : "–"))));
+  });
+  $("blocks").replaceChildren(head, ...rows);
+}
+
+function problem(text) { $("problem").hidden = !text; $("problem").textContent = text ?? ""; }
+async function get(path) {
+  const response = await fetch(location.origin + path, { cache: "no-store" });
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  return response.json();
+}
+async function refresh() {
+  try {
+    const tests = await get("/api/tests");
+    if (!tests.length) { $("content").hidden = true; problem("No test has sent data yet."); return; }
+    const chosen = tests.some(t => t.name === current) ? current : tests[0].name;
+    if (document.activeElement !== $("tests")) {
+      $("tests").replaceChildren(...tests.map(t => el("option", { value: t.name }, `${t.name}${t.running ? " (running)" : ""}`)));
+      $("tests").value = chosen;
+    }
+    data = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
+    problem(null); $("content").hidden = false;
+    verdict(); machines(); chart(); blocks();
+    const first = data.runs[0];
+    $("footer").textContent = `Seed ${first.seed}${first.hash ? `, ${first.hash}` : ""}, workload ${first.workload.slice(0, 12)}. Started ${new Date(first.started * 1000).toLocaleString()}. Updated ${new Date().toLocaleTimeString()}.`;
+  } catch (error) { problem(`Cannot update: ${error.message}. Retrying.`); }
+}
+$("tests").addEventListener("change", () => { current = $("tests").value; location.hash = encodeURIComponent(current); $("tests").blur(); refresh(); });
+addEventListener("resize", () => data && chart());
+(async function loop() { await refresh(); setTimeout(loop, document.hidden ? 15000 : 3000); })();
+</script>
+</body>
+</html>
