@@ -53,6 +53,7 @@ class Run:
         self.header, self.content = {}, {}
         self.roots = bytearray()
         self.last, self.size = -1, 0
+        self.recent = []
         self.meta = {"summary": {}, "samples": [], "seen": 0}
         if (path := folder / "meta.json").exists():
             self.meta = json.loads(path.read_text())
@@ -112,18 +113,24 @@ class Run:
         self.meta["seen"] = now
         if summary:
             self.meta["summary"] = summary
-        samples = self.meta["samples"]
-        point = [round(now, 1), max(self.last, 0)]
-        if text and (not samples or now - samples[-1][0] >= 2):
-            samples.append(point)
-        elif text:
-            samples[-1] = point
-        if len(samples) > 2 * POINTS:
-            # Every second one, but always the first and the newest.
-            samples[:] = samples[:-1:2] + samples[-1:]
+        if text:
+            self.sample([round(now, 1), max(self.last, 0)])
         tmp = self.folder / "meta.json.tmp"
         tmp.write_text(json.dumps(self.meta))
         tmp.replace(self.folder / "meta.json")
+
+    def sample(self, point):
+        """Evenly spaced points for the chart, however long the run: the step
+        between them doubles when there are too many. The last is the newest."""
+        self.recent = [p for p in self.recent if p[0] >= point[0] - 60] + [point]
+        samples, step = self.meta["samples"], self.meta.setdefault("step", 2)
+        if len(samples) > 1 and samples[-1][0] - samples[-2][0] < step:
+            samples[-1] = point
+        else:
+            samples.append(point)
+        if len(samples) > 2 * POINTS:
+            self.meta["step"] = 2 * step
+            samples[:] = samples[:-1:2] + samples[-1:]
 
     def record(self, block):
         if not 0 <= block <= self.last:
@@ -146,7 +153,7 @@ class Run:
         if status == "running" and now - self.meta["seen"] > STALE:
             status = "silent"
         samples = self.meta["samples"]
-        recent = [s for s in samples if s[0] >= samples[-1][0] - 60] if samples else []
+        recent = self.recent
         rate = None
         if len(recent) > 1 and recent[-1][0] > recent[0][0]:
             rate = (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0])
