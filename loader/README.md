@@ -88,6 +88,9 @@ target/release/golemdb-soak compare ref/trace.csv run/trace.csv other/trace.csv
 
 # The same loader on another golemdb version: bin/golemdb-soak-<hash>.
 ./build-against.sh <full commit hash> [golemdb git url]
+
+# For 64-bit ARM, cross-compiled with Docker: bin/golemdb-soak-arm64.
+./build-arm64.sh
 ```
 
 `compare` and `--expect` exit with 0 when every block recorded in both traces is the same, and
@@ -561,18 +564,20 @@ there when the run is twice as long, and its end value keeps rising.
 
 ## Results
 
-### The same state on two versions and two configurations (2026-12-28)
+### The same state on two versions, configurations and CPU architectures (2026-12-28)
 
-`soak-repro.toml` for 1,500 blocks (10,000 entities, seed 1) on tmpfs, x86-64: `input`,
+`soak-repro.toml` for 1,500 blocks (10,000 entities, seed 1) on tmpfs: `input`,
 `state_root` and `index_root` were the same in every block, and `content` at blocks 500, 1,000 and
 1,500, between
 
-- golemdb `681fdf1`, 4 KiB pages, pruning window 256 (the reference), and a second run of it;
+- golemdb `681fdf1`, 4 KiB pages, pruning window 256, x86-64 (the reference), and a second run of it;
 - golemdb `ff5bf17`, same settings;
-- golemdb `681fdf1`, 16 KiB pages, no pruning.
+- golemdb `681fdf1`, 16 KiB pages, no pruning;
+- golemdb `681fdf1` on a Raspberry Pi 5 (64-bit ARM, 16 KiB system pages), with `--expect`: 28
+  blocks per second, 55 s.
 
 State root at block 1,500: `ad511a5fd74971004ccc14855adf13120c4dc943b0f91e0154545dda0c08941d`.
-Not yet run: another machine, another CPU architecture, `blake3`, long runs.
+Not yet run: `blake3`, long runs, runs on disk.
 
 ### `681fdf1` against `ff5bf17` (2026-12-28)
 
