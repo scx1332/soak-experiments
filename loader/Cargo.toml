@@ -9,14 +9,14 @@ description = "Open-ended soak-test loader for golemdb: constant live entities, 
 
 [dependencies]
 # The golemdb under test. The three `rev`s must be equal: change them together,
-# e.g. `sed -i 's/681fdf1a3b0be64856a6aeb69514b585d6b3bd7a/<new full hash>/' Cargo.toml`.
+# e.g. `sed -i 's/af81d0e177ebeb5eaae9ad1211df8fa91bd0fc90/<new full hash>/' Cargo.toml`.
 # build.rs fails the build if they resolve to different commits.
-golemdb-api = { git = "https://github.com/scx1332/golemdb", rev = "681fdf1a3b0be64856a6aeb69514b585d6b3bd7a" }
-golemdb-storage = { git = "https://github.com/scx1332/golemdb", rev = "681fdf1a3b0be64856a6aeb69514b585d6b3bd7a" }
-golemdb-storage-mdbx = { git = "https://github.com/scx1332/golemdb", rev = "681fdf1a3b0be64856a6aeb69514b585d6b3bd7a" }
+golemdb-api = { git = "https://github.com/scx1332/golemdb", rev = "af81d0e177ebeb5eaae9ad1211df8fa91bd0fc90" }
+golemdb-storage = { git = "https://github.com/scx1332/golemdb", rev = "af81d0e177ebeb5eaae9ad1211df8fa91bd0fc90" }
+golemdb-storage-mdbx = { git = "https://github.com/scx1332/golemdb", rev = "af81d0e177ebeb5eaae9ad1211df8fa91bd0fc90" }
 # Only for per-table statistics in a child process (src/space.rs). Pinned exactly
 # as golemdb pins it: a new golemdb rev that changes its pin needs the same change here.
-libmdbx = "=0.6.6"
+libmdbx = "=0.9.0"
 
 anyhow = "1"
 blake3 = "1"

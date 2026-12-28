@@ -1,12 +1,15 @@
 # Known failures
 
-Settings that make golemdb fail, kept as they are to reproduce the error. Nothing here is fixed or
-worked around.
+Settings that make golemdb fail, kept as they are to reproduce the error.
 
 ## `invalid-argument-block-37.toml` (2026-12-28)
 
+Fails with golemdb `681fdf1` (libmdbx 0.6.6). No longer fails with `af81d0e` in the fork, which only
+updates libmdbx to 0.9.0: the same settings pass, with the same states as a run that never failed.
+
 ```sh
-target/release/golemdb-soak known-failures/invalid-argument-block-37.toml --db-dir /dev/shm/kf --out /tmp/kf
+LIBMDBX=0.6.6 ./build-against.sh 681fdf1a3b0be64856a6aeb69514b585d6b3bd7a
+bin/golemdb-soak-681fdf1a3b0b known-failures/invalid-argument-block-37.toml --db-dir /dev/shm/kf --out /tmp/kf
 # error: committing block 37: internal database error: storage backend error: Invalid argument: Invalid argument
 ```
 
@@ -32,11 +35,16 @@ What was traced:
   the value.
 - The pointer it was given lies exactly on a page boundary (offset 0 of a 16 KiB page).
 
-What probably happens (from reading the code, not proven): the value read is empty and is stored at
-the very end of its page, so its address is already the start of the next page. If that page is the
-inside of a large value, it has no page header and MDBX refuses the pointer. golemdb's pruning
-queue (`STALE`, `crates/pruning/src/gc.rs`) stores empty values. If so, the settings above only
-decide when the pages happen to line up, and "no failure" does not mean that a longer run is safe.
+The cause, confirmed by a trace of the failing call:
+
+- The value read is empty (length 0) and stored at the very end of its page, so its address is
+  already the start of the next page. In the traced run it was in the table `CellChangeSet`.
+- The next page had no page header in the file (all zeros), so MDBX refused the pointer.
+- libmdbx 0.7.0 fixed it (commit `f49babe`): it copies values read in a write transaction and no
+  longer calls `mdbx_is_dirty`.
+
+The settings only decide when pages happen to line up this way: with 0.6.6, "no failure" in the
+table does not mean that a longer run is safe.
 
 The same message was seen once at block 736 of a large-payload run on the branch `ev/enable-lifo`;
 whether it has the same cause is unknown.
