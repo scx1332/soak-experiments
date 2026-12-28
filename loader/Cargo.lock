@@ -341,7 +341,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "golemdb-api"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "golemdb-branch"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-cells",
  "golemdb-immutable-data",
@@ -378,7 +378,7 @@ dependencies = [
 [[package]]
 name = "golemdb-cells"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-history",
  "golemdb-merkle",
@@ -390,7 +390,7 @@ dependencies = [
 [[package]]
 name = "golemdb-history"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-storage",
  "roaring",
@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "golemdb-immutable-data"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-cells",
  "golemdb-storage",
@@ -412,7 +412,7 @@ dependencies = [
 [[package]]
 name = "golemdb-index"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-cells",
  "golemdb-history",
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "golemdb-merkle"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "blake3",
  "golemdb-storage",
@@ -438,7 +438,7 @@ dependencies = [
 [[package]]
 name = "golemdb-metering"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-cells",
  "golemdb-storage",
@@ -450,7 +450,7 @@ dependencies = [
 [[package]]
 name = "golemdb-pruning"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-cells",
  "golemdb-history",
@@ -462,7 +462,7 @@ dependencies = [
 [[package]]
 name = "golemdb-query"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -478,7 +478,7 @@ dependencies = [
 [[package]]
 name = "golemdb-record"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -514,12 +514,12 @@ dependencies = [
 [[package]]
 name = "golemdb-storage"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 
 [[package]]
 name = "golemdb-storage-mdbx"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/golemdb?rev=ff5bf17424521dedd0f547e2cfd30c74cb50a0e7#ff5bf17424521dedd0f547e2cfd30c74cb50a0e7"
+source = "git+https://github.com/scx1332/golemdb?rev=681fdf1a3b0be64856a6aeb69514b585d6b3bd7a#681fdf1a3b0be64856a6aeb69514b585d6b3bd7a"
 dependencies = [
  "golemdb-storage",
  "libmdbx",

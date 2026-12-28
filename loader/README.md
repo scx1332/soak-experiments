@@ -71,7 +71,7 @@ The golemdb under test is pinned in `Cargo.toml` by `rev`, on three lines (`gole
 on all three, for example
 
 ```sh
-sed -i 's/ff5bf17424521dedd0f547e2cfd30c74cb50a0e7/<new full hash>/' Cargo.toml
+sed -i 's/681fdf1a3b0be64856a6aeb69514b585d6b3bd7a/<new full hash>/' Cargo.toml
 cargo test && cargo build --release
 ```
 
@@ -493,6 +493,19 @@ there when the run is twice as long, and its end value keeps rising.
 | `query` | `n` entities, then eleven queries timed at every checkpoint after the fill (median of `runs`). Run it at two sizes. |
 
 ## Results
+
+### `681fdf1` against `ff5bf17` (2026-12-28)
+
+The loader is pinned to golemdb `681fdf1` (upstream `main` of 2026-12-23) and needed no code
+change. Two probes on tmpfs, pruning window 64, gave the same table sizes as at `ff5bf17`:
+
+- `empty`, 40,000 commits: 1,083 bytes in use per commit at both versions. The growth from the
+  `#roots` cells, described below, is still there.
+- `churn`, 10,000 commits: 1,415 bytes in use per commit at both versions.
+
+The two-hour soak has not been repeated at this version.
+
+### `ff5bf17` (2026-12-15)
 
 golemdb `ff5bf17`, 4 KiB pages, pruning window 256, on the development machine (12 threads, NVMe
 RAID0), 2026-12-15.
