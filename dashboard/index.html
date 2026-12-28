@@ -35,7 +35,7 @@ select { font: inherit; color: inherit; background: var(--surface); border: 1px 
 .small { font-size: 13px; }
 #verdict { display: flex; gap: 16px; align-items: center; }
 #icon { flex: none; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; font-size: 26px; font-weight: 700; color: #fff; background: var(--muted); }
-#icon.good { background: var(--good); } #icon.bad { background: var(--critical); }
+#icon.good { background: var(--good); } #icon.warn { background: var(--warning); color: #191919; } #icon.bad { background: var(--critical); }
 #headline { font-size: 26px; font-weight: 650; line-height: 1.25; }
 .machines { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
 .machines .card { margin: 0; }
@@ -199,9 +199,15 @@ function verdict() {
   const skipped = others.length - comparable.length;
   if (skipped && comparable.length) detail += ` ${plural(skipped, "run")} left out: different workload settings.`;
   if (data.storage.first && !different.length) detail += ` The page counts of the database files differ from block ${fmt.format(data.storage.first.block)} (see below).`;
+  const silent = data.runs.filter(r => r.status === "silent");
+  if (silent.length && kind !== "bad") {
+    detail = `${headline}. ${detail}`;
+    [kind, icon] = ["warn", "!"];
+    headline = silent.map(r => `${label(r)} has sent nothing for ${duration(data.now - r.seen)}`).join(", ");
+  }
   $("icon").className = kind; $("icon").textContent = icon;
   $("headline").textContent = headline; $("detail").textContent = detail;
-  document.title = (kind === "bad" ? "✕ " : kind === "good" ? "✓ " : "") + "golemdb long-running test";
+  document.title = (kind === "bad" ? "✕ " : kind === "warn" ? "! " : kind === "good" ? "✓ " : "") + "golemdb long-running test";
 }
 
 function status(run) {

@@ -1,0 +1,12 @@
+[Unit]
+Description=Reboots and continues the soak test when its drive drops out
+After=network.target
+
+[Service]
+ExecStart=/usr/local/sbin/soak-keeper.sh keep
+Restart=on-failure
+RestartSec=30
+# The test is a unit of its own and is not stopped with this one.
+
+[Install]
+WantedBy=multi-user.target

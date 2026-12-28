@@ -121,7 +121,15 @@ def read_summary(out):
     except (FileNotFoundError, ValueError):
         return None, None
     window = s.get("latest_window") or {}
-    return s["first_started_unix_ms"], {
+    # The start names the run. The summary's changes when a run resumes after
+    # a crash, so the first one is kept.
+    kept = out / "started"
+    try:
+        started = int(kept.read_text())
+    except (FileNotFoundError, ValueError):
+        started = s["first_started_unix_ms"]
+        kept.write_text(f"{started}\n")
+    return started, {
         "status": s["status"],
         "stop_reason": s["stop_reason"],
         "error": s["error"],
@@ -174,6 +182,52 @@ class Storage:
         yield [int(row["commit"]), row["table"], None, number(row["entries"]), number(row["depth"]), int(row["pages"])]
 
 
+class Trace:
+    """Where to continue in trace.csv. Found by block number, not by the
+    server's size: after a crash the file can be shorter than what was sent,
+    and a resume adds a line."""
+
+    def __init__(self, path):
+        self.path, self.block, self.offset, self.file = path, -1, 0, None
+
+    def read(self):
+        try:
+            file = self.path.stat().st_ino
+        except FileNotFoundError:
+            return ""
+        if file != self.file:  # a resume may replace the file by a shorter one
+            self.file = file
+            self.find(self.block)
+        return whole_lines(self.path, self.offset)
+
+    def find(self, block):
+        self.block, self.offset = block, 0
+        if block < 0 or not self.path.exists():
+            return
+        at = 0
+        with self.path.open("rb") as file:
+            for line in file:
+                at += len(line)
+                number = line.split(b",", 1)[0]
+                if number.isdigit():
+                    if int(number) > block:
+                        break
+                    self.offset = at
+
+    def sent(self, text, block):
+        self.offset, self.block = self.offset + len(text), block
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def whole_lines(path, offset, limit=CHUNK):
     try:
         with path.open("rb") as file:
@@ -200,15 +254,19 @@ def main():
     updated = time.monotonic()
     disk = storage = None
     token = args.token_file.read_text().strip()
-    offset, wait = 0, args.every
+    trace, size, wait = Trace(args.out / "trace.csv"), 0, args.every
     while True:
-        # The summary first: once it says the run ended, the trace is complete.
+        # The process and the summary first: once they say the run ended, the
+        # trace is complete. An old summary says so too while a resume starts.
+        running = args.pid is not None and alive(args.pid)
         started, summary = read_summary(args.out)
         if started is None:
             time.sleep(1)
             continue
-        text = whole_lines(args.out / "trace.csv", offset)
-        body = {"test": args.test, "started": started, "offset": offset, "trace": text}
+        if running:
+            summary.update(status="running", stop_reason=None, error=None)
+        text = trace.read()
+        body = {"test": args.test, "started": started, "offset": size, "trace": text}
         if throttle:
             summary["cpu_limit"], summary["cpu_used"] = round(throttle.limit, 1), throttle.used()
         summary["cpu_temp"] = temperature(CPU_SENSORS)
@@ -227,7 +285,8 @@ def main():
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 answer = json.load(response)
-                offset, wait = answer["offset"], args.every
+                size, wait = answer["offset"], args.every
+                trace.sent(text, answer["block"])
             if answer.get("storage"):
                 storage.sent()
             if throttle:  # without an answer the last limit stays
@@ -236,7 +295,9 @@ def main():
                 updated = now
         except urllib.error.HTTPError as error:
             if error.code == 409:
-                offset = json.load(error)["offset"]
+                answer = json.load(error)
+                size = answer["offset"]
+                trace.find(answer["block"])
                 continue
             if error.code < 500:
                 raise SystemExit(f"refused ({error.code}): {error.read(300).decode()}")

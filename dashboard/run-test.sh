@@ -9,7 +9,7 @@
 set -uo pipefail
 test=$1 binary=$2 config=$3 db=$4 out=$5; shift 5
 mkdir -p "$out"
-[[ " $* " == *" --resume "* ]] || rm -f "$out/summary.json" # an older run's
+[[ " $* " == *" --resume "* ]] || rm -f "$out/summary.json" "$out/started" # an older run's
 group="" options=()
 if [[ ${THROTTLE:-} == 1 ]]; then
   top=$(dirname "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)")

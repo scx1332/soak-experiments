@@ -392,7 +392,7 @@ class Metrics:
             )
             for block, part, *values in rows:
                 blocks.setdefault(block, {}).setdefault(part, {})[run.folder.name] = values
-        latest, tables = [], None
+        latest, newest, tables = [], [], None
         for block in sorted(blocks):
             parts, compared, different = blocks[block], False, []
             for part, by_run in parts.items():
@@ -407,17 +407,19 @@ class Metrics:
             if different and first is None:
                 first = {"block": block, "parts": sorted(different)}
             entry = {"block": block, "compared": compared, "different": sorted(different), "parts": parts}
-            latest = latest[-9:] + [entry]
+            newest = newest[-9:] + [entry]
+            if compared:
+                latest = latest[-9:] + [entry]
             if any(v[1] is not None for by_run in parts.values() for v in by_run.values()):
                 if compared or tables is None or not tables["compared"]:
                     tables = entry
-        last = max((b["block"] for b in latest if b["compared"]), default=None)
+        last = latest[-1]["block"] if latest else None
         return {
             "runs": [run.folder.name for run in runs],
             "checks": checks,
             "last": last,
             "first": first,
-            "latest": latest[::-1],
+            "latest": (latest or newest)[::-1],
             "tables": tables,
         }
 
@@ -557,7 +559,7 @@ class Store:
                 runs[name] = Run(folder)
             run = runs[name]
             if offset != run.size:
-                raise Refused(409, "send from `offset`", offset=run.size)
+                raise Refused(409, "send from `offset`", offset=run.size, block=run.last)
             if run.size + len(text) > MAX_TRACE:
                 raise Refused(413, "the trace is too large")
             before, known = run.meta["summary"].get("status"), bool(run.header)
@@ -578,7 +580,7 @@ class Store:
                     stored = True
                 except sqlite3.Error as error:  # it is sent again
                     print(f"page counts: {error}", file=sys.stderr, flush=True)
-            return {"offset": run.size, "ahead": self.ahead(test, run), "storage": stored}
+            return {"offset": run.size, "block": run.last, "ahead": self.ahead(test, run), "storage": stored}
 
     def history(self, name, minutes):
         if not (minutes.isdecimal() and len(minutes) < 8):

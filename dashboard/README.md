@@ -39,6 +39,19 @@ The slowest gets 100 % of a core (no limit); the others get the share that keeps
 blocks ahead, and 1 % from 5 blocks on (`--ahead`). Runs that ended, or sent nothing for 45
 seconds, are not waited for. Without a connection the last limit stays. Set `blocks_per_second = 0`.
 
+## Continue after a drive drops out
+
+`soak-keeper.sh` (root, `soak-keeper.service`) is for a machine whose database drive can drop off
+the bus. When the drive cannot be read for 30 seconds it reboots the machine, at most 3 times an
+hour and 8 times a day; after every boot it checks the file system (`e2fsck -p`), mounts the drive
+and continues the test with `--resume`. If the file system needs a check by hand it does nothing.
+A test that ends while the drive is fine has failed or was stopped by hand, and is left alone until
+`sudo soak-keeper.sh start`. Its log is `/var/lib/soak-keeper/log`.
+
+Settings, in `/etc/soak-keeper.conf`: `TEST RUN_AS DIR BINARY CONFIG DB OUT TOKEN URL DEVICE MOUNT`
+(`NAME=value` lines). Only `DB` belongs on the drive that can fail: keep `DIR` and `OUT` elsewhere,
+because the end of a file written just before is lost. `DIR` holds `run-test.sh` and `push.py`.
+
 ## History
 
 `/var/lib/soak-dashboard/metrics.sqlite` keeps, for good, a row per run (`runs`: settings, status,
