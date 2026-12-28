@@ -141,6 +141,14 @@ impl Live {
             .find(|&n| self.expiry(n).is_some())
     }
 
+    /// The numbers of the entities in the database, ascending.
+    pub fn entities(&self) -> impl Iterator<Item = u64> {
+        (self.base..)
+            .zip(&self.slots)
+            .filter(|&(_, &slot)| slot != GONE)
+            .map(|(n, _)| n)
+    }
+
     pub fn expiries(&self) -> &ExpiryCounts {
         &self.expiries
     }
@@ -318,5 +326,6 @@ mod tests {
             assert!(n >= 40 && n.is_multiple_of(3), "{n}");
         }
         assert_eq!(live.sample(&mut rng, 100), None);
+        assert!(live.entities().eq((0..100).step_by(3)));
     }
 }

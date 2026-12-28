@@ -68,12 +68,17 @@ struct SummaryFile<'a, 'b> {
 pub struct Previous {
     pub first_started_unix_ms: u64,
     pub head: u64,
-    pub state_root: String,
     pub config: serde_json::Value,
     pub growth: Growth,
 }
 
 impl Previous {
+    /// The pruning window the previous run used; 0 for none.
+    pub fn pruning_window(&self) -> u64 {
+        let window = &self.config["database"]["pruning_window"];
+        window.as_u64().unwrap_or(0)
+    }
+
     /// `None` when there is no readable summary.
     pub fn read(out: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(out.join(FILE)).ok()?;

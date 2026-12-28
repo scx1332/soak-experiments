@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 /// shape must not name it.
 pub const EXPIRES_AT: &str = "$expiresAt";
 
+/// The loader keeps 8 bytes per value of a `zipf` cell.
+const MAX_ZIPF: u64 = 10_000_000;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -27,6 +30,8 @@ pub struct Config {
     pub stop: Stop,
     #[serde(default)]
     pub metrics: Metrics,
+    #[serde(default)]
+    pub trace: TraceConfig,
     #[serde(default)]
     pub growth: GrowthConfig,
     #[serde(default = "default_shape")]
@@ -161,6 +166,25 @@ impl Default for Metrics {
             queries_every: 5000,
             query_runs: 20,
             progress_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TraceConfig {
+    /// A `trace.csv` line every N blocks.
+    pub every: u64,
+    /// Read the whole database back and record its digest every N blocks;
+    /// 0 for never.
+    pub content_every: u64,
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self {
+            every: 1,
+            content_every: 5000,
         }
     }
 }
@@ -399,6 +423,7 @@ impl Config {
             ("queries_every", m.queries_every),
             ("query_runs", m.query_runs),
             ("progress_secs", m.progress_secs),
+            ("every", self.trace.every),
         ] {
             ensure!(value >= 1, "`{name}` must be at least 1");
         }
@@ -441,6 +466,10 @@ impl Config {
             ensure!(
                 !(attribute && cell.ty == ValueType::Bytes),
                 "`{name}`: `bytes` is for fields only"
+            );
+            ensure!(
+                cell.distribution != Distribution::Zipf || cell.cardinality <= MAX_ZIPF,
+                "`{name}`: a `zipf` cell has at most {MAX_ZIPF} values"
             );
             ensure!(
                 !(cell.ty == ValueType::Bytes && cell.distribution == Distribution::Unique),

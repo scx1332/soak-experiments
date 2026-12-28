@@ -22,6 +22,7 @@ mod space;
 mod state;
 mod summary;
 mod sys;
+mod trace;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,7 +32,8 @@ use anyhow::{Context, Result, bail};
 use run::{Options, Start};
 
 const USAGE: &str = "usage: golemdb-soak <config.toml> --db-dir <dir> --out <dir> \
-                     [--fresh | --resume] [--fail-on-growth]\n       golemdb-soak probe list | <name> ...";
+                     [--fresh | --resume] [--expect <trace.csv>] [--fail-on-growth]\n       \
+                     golemdb-soak compare <reference trace.csv> <trace.csv>...\n       golemdb-soak probe list | <name> ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
         [flag, dir] if flag == "--table-stats" => {
             space::print(Path::new(dir)).map(|()| ExitCode::SUCCESS)
         }
+        [command, rest @ ..] if command == "compare" => trace::main(rest),
         [command, rest @ ..] if command == "probe" => probe::main(rest),
         _ => parse(args).and_then(|options| run::run(&options)),
     };
@@ -51,11 +54,13 @@ fn main() -> ExitCode {
 fn parse(args: Vec<String>) -> Result<Options> {
     let (mut config, mut db_dir, mut out) = (None, None, None);
     let (mut fresh, mut resume, mut fail_on_growth) = (false, false, false);
+    let mut expect = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db-dir" => db_dir = Some(PathBuf::from(args.next().context(USAGE)?)),
             "--out" => out = Some(PathBuf::from(args.next().context(USAGE)?)),
+            "--expect" => expect = Some(PathBuf::from(args.next().context(USAGE)?)),
             "--fresh" => fresh = true,
             "--resume" => resume = true,
             "--fail-on-growth" => fail_on_growth = true,
@@ -78,6 +83,7 @@ fn parse(args: Vec<String>) -> Result<Options> {
         db_dir,
         out,
         start,
+        expect,
         fail_on_growth,
     })
 }

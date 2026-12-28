@@ -5,7 +5,6 @@
 use anyhow::{Result, bail};
 use golemdb_api::{Budget, CellValue, RecordKey, RecordOp, op};
 use rand::Rng;
-use rand_distr::Zipf;
 
 use crate::config::{Distribution, EXPIRES_AT, Len, ShapeConfig, ValueType};
 
@@ -19,8 +18,36 @@ struct Cell {
     ty: ValueType,
     cardinality: u64,
     distribution: Distribution,
-    zipf: Option<Zipf<f64>>,
+    zipf: Option<Zipf>,
     len: Len,
+}
+
+/// Zipf with exponent 1 over ranks `0..n`: rank r has weight 1 / (r + 1).
+/// In integers only: `ln` and `exp`, which the usual sampler needs, may round
+/// differently on another machine, and the input must be the same everywhere.
+struct Zipf {
+    /// Running sums of the weights.
+    sums: Vec<u64>,
+}
+
+impl Zipf {
+    fn new(n: u64) -> Self {
+        let mut sum = 0;
+        let weight = |rank: u64| (1u64 << 40) / rank;
+        let sums = (1..=n)
+            .map(|rank| {
+                sum += weight(rank);
+                sum
+            })
+            .collect();
+        Self { sums }
+    }
+
+    fn sample(&self, rng: &mut impl Rng) -> u64 {
+        let total = *self.sums.last().expect("cardinality is at least 1");
+        let roll = rng.random_range(0..total);
+        self.sums.partition_point(|&sum| sum <= roll) as u64
+    }
 }
 
 /// An operation and the value bytes it writes.
@@ -37,7 +64,7 @@ impl Shape {
             .chain(fields)
             .map(|(spec, attribute)| {
                 let zipf = match spec.distribution {
-                    Distribution::Zipf => Some(Zipf::new(spec.cardinality as f64, 1.0)?),
+                    Distribution::Zipf => Some(Zipf::new(spec.cardinality)),
                     _ => None,
                 };
                 Ok(Cell {
@@ -170,7 +197,7 @@ impl Cell {
 
     fn rank(&self, rng: &mut impl Rng) -> u64 {
         match &self.zipf {
-            Some(zipf) => rng.sample(zipf) as u64 - 1,
+            Some(zipf) => zipf.sample(rng),
             None => rng.random_range(0..self.cardinality),
         }
     }
@@ -231,6 +258,21 @@ mod tests {
         for skipped in [b"id".as_slice(), b"created", EXPIRES_AT.as_bytes()] {
             assert!(!names.contains(&skipped));
         }
+    }
+
+    #[test]
+    fn zipf_ranks_follow_their_weights_and_never_change() {
+        let zipf = Zipf::new(50);
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let mut seen = [0u32; 50];
+        for _ in 0..100_000 {
+            seen[zipf.sample(&mut rng) as usize] += 1;
+        }
+        // The harmonic number H(50) is 4.499: rank 0 has 22.2%, rank 9 2.2%.
+        assert!((21_700..22_800).contains(&seen[0]), "{}", seen[0]);
+        assert!((2_050..2_400).contains(&seen[9]), "{}", seen[9]);
+        assert!(seen[49] > 300);
+        assert_eq!(Zipf::new(1).sample(&mut rng), 0);
     }
 
     #[test]

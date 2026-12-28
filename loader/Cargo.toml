@@ -19,9 +19,9 @@ golemdb-storage-mdbx = { git = "https://github.com/scx1332/golemdb", rev = "681f
 libmdbx = "=0.6.6"
 
 anyhow = "1"
+blake3 = "1"
 rand = "0.9"
 rand_chacha = "0.9"
-rand_distr = "0.5"
 rustix = { version = "1", features = ["fs", "param", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

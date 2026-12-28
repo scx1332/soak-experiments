@@ -5,11 +5,16 @@ public `Api` with an Arkiv-like workload that holds the number of entities in th
 constant, and measures whether the database stops growing once that number is constant. It runs
 until it is stopped, writes its metrics while it runs, and can be stopped, killed and resumed.
 
+It also records the state after every block, so that the same seeded workload can be run on other
+machines, configurations and golemdb versions and checked for exactly the same state: see
+[Reproducing a run](#reproducing-a-run).
+
 It is the open-ended sibling of golemdb's fixed-length load benchmark (`crates/bench/load`) and
 shares its record shape and ideas: deterministic values, values named by rank in queries, MDBX
 page counters for bytes written, and per-table statistics read by a child process.
 
 - [Build and run](#build-and-run)
+- [Reproducing a run](#reproducing-a-run)
 - [Testing another golemdb commit](#testing-another-golemdb-commit)
 - [What a block does](#what-a-block-does)
 - [Configuration](#configuration)
@@ -41,10 +46,11 @@ target/release/golemdb-soak soak-small.toml --db-dir /data/soak/db --out /data/s
 | (neither of the next two) | Start a new database; refuse if `--db-dir` already holds one. |
 | `--fresh` | Delete the database in `--db-dir` first (only `mdbx.dat` and `mdbx.lck`; any other file there is an error), and start the output files over. |
 | `--resume` | Continue the database in `--db-dir`; append to the output files. |
+| `--expect <trace.csv>` | Compare every block with this trace, stop at the first that differs (exit 3) or at the trace's last block. |
 | `--fail-on-growth` | Stop cleanly at the first window whose verdict is `growing`, and exit with 2. |
 
 Exit codes: 0 after a clean stop, 1 after an error or a failed self-check (the summary then has
-`"status": "failed"` and the error), 2 for `--fail-on-growth`, 130 after a second SIGINT or
+`"status": "failed"` and the error), 2 for `--fail-on-growth`, 3 for a state that differs (`--expect`, `compare`), 130 after a second SIGINT or
 SIGTERM.
 
 **Stopping.** SIGINT (Ctrl-C) or SIGTERM finishes the current block, runs the self-checks once
@@ -63,6 +69,58 @@ commit 4124  26.2 blk/s  live 10000/10000  backlog 0 blk 0 ent  file 0.78 GiB  i
 Tests: `cargo test` runs the unit tests, `tests/api_contract.rs` (the golemdb API behaviour the
 loader relies on, against the pinned golemdb) and `tests/e2e.rs`, which runs the binary on a tiny
 configuration in a temporary directory (put `TMPDIR` on a filesystem with a few hundred MB free).
+
+## Reproducing a run
+
+The input is generated from the configuration and its `seed`; no input file is needed. Every run
+writes `trace.csv`: for each block, a hash of the operations that went in and the state that came
+out.
+
+```sh
+# On the first machine: the reference.
+target/release/golemdb-soak soak-repro.toml --db-dir /data/db --out /data/ref
+
+# On any other machine, configuration or version: stop at the first block that differs ...
+target/release/golemdb-soak soak-repro.toml --db-dir /data/db --out /data/run --expect ref/trace.csv
+
+# ... or let the runs finish and compare the traces afterwards.
+target/release/golemdb-soak compare ref/trace.csv run/trace.csv other/trace.csv
+
+# The same loader on another golemdb version: bin/golemdb-soak-<hash>.
+./build-against.sh <full commit hash> [golemdb git url]
+```
+
+`compare` and `--expect` exit with 0 when every block recorded in both traces is the same, and
+with 3 when one differs. Runs of different lengths compare up to the shorter one. After a mismatch
+the database is left as it was at that block.
+
+**What must be the same:** `seed`, `hash`, `limits`, `[population]`, `[operations]` and `[shape]`.
+Their hash is the trace's `workload`; traces of different workloads are refused. **Everything else
+may differ:** machine, golemdb version, page size, file growth, pruning window, pacing, metrics,
+queries, stops and resumes. None of it may change the state, which is what the test shows.
+
+| Column | Meaning |
+| --- | --- |
+| `block` | The block, 0 for genesis. |
+| `input` | BLAKE3 (first 16 bytes) of the block's operations in order: purges, deletes, updates, extends, creates and the state record, with every value. |
+| `state_root`, `index_root` | What `seal` returned. |
+| `content` | Every `content_every` blocks and at `max_commits`: a hash of the state record and every live entity, read back with `get`. |
+
+**Reading a difference:**
+
+- `input` first: the runs did not apply the same operations. Purges delete what a query on
+  `$expiresAt` returns, so either that query answered differently or the generator is at fault.
+- a root first, `input` the same: golemdb turned the same operations into another state.
+- roots differ but `content` is the same: the data agree and only the roots differ. Expected
+  between versions that changed how roots are computed; such versions can only be compared by
+  `content`, with `compare`.
+
+The state root covers earlier commits too (`#roots`), so once two runs differ, all later roots do.
+
+**What the generator does to be portable:** integer arithmetic for `zipf` values (`ln` and `exp`
+may round differently on another machine), a fixed random generator (ChaCha8, versions pinned by
+`Cargo.lock`), and no setting of the node in the state record. A change to the generator must raise
+`GENERATOR` in `src/trace.rs`, so that old traces are refused instead of reported as different.
 
 ## Testing another golemdb commit
 
@@ -127,8 +185,8 @@ the fill, a created entity expires at B + a lifetime drawn uniformly from
 bytes are a bijective 64-bit mix of n and the seed, the other 24 are derived from them, and a key
 decodes by inverting the mix and re-encoding. Values come from a random stream seeded by (seed,
 block number); `unique` values derive from n. Nothing else feeds the database, so the same
-configuration gives the same database at the same commit, whether the run was stopped and
-resumed or not. `tests/e2e.rs` checks this by comparing state roots.
+workload gives the same state at the same commit, whether the run was stopped and resumed or not.
+`tests/e2e.rs` checks this by comparing traces.
 
 **Timers.** Generating values (between the purge and the operations) is outside every timer. A
 block's time is purge + operations + state record + seal + commit.
@@ -208,6 +266,13 @@ probability 0.5 each block)
 | `query_runs` | 20 | Runs of each query; fewer if one query has taken 10 s. |
 | `progress_secs` | 30 | A progress line this often. |
 
+**`[trace]`** (see [Reproducing a run](#reproducing-a-run))
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `every` | 1 | A `trace.csv` line every N blocks (every block with `--expect`). About 170 bytes each. |
+| `content_every` | 5000 | Read every live entity back and record its hash every N blocks, and at `max_commits`; 0 for never. |
+
 **`[growth]`** (see [The growth verdict](#the-growth-verdict))
 
 | Key | Default | Meaning |
@@ -242,7 +307,8 @@ attributes and a `payload` field of 1–4 KiB for 90% of entities and 4–100 Ki
 
 All files are in `--out`, appended to on `--resume` and started over otherwise. Every CSV row is
 flushed when written, and `summary.json` is replaced atomically (written to `summary.json.tmp`,
-then renamed), so a run killed with SIGKILL leaves complete files. Nothing is kept per commit: a
+then renamed), so a run killed with SIGKILL leaves complete files. `trace.csv` has a line
+per block (see [Reproducing a run](#reproducing-a-run)); of the rest nothing is kept per commit: a
 long run writes one `windows.csv` row per window, about 20 `tables.csv` rows per
 `tables_every`, one `queries.csv` row per query per `queries_every` and about 8 `checks.csv`
 rows per `checks_every`.
@@ -339,7 +405,8 @@ new baseline.
 
 `--resume` opens the existing database and reads the state record at the head: the block number,
 the next entity number, the oldest live entity number, the purge cursor, the number of entities,
-the fill's last block, the latest expiry block ever set, the pruning window in use and the totals.
+the fill's last block, the latest expiry block ever set and the totals. The previous pruning window
+comes from `summary.json`.
 The record must belong to the head's block (otherwise something else committed) and its seed must
 match the configuration.
 
@@ -493,6 +560,19 @@ there when the run is twice as long, and its end value keeps rising.
 | `query` | `n` entities, then eleven queries timed at every checkpoint after the fill (median of `runs`). Run it at two sizes. |
 
 ## Results
+
+### The same state on two versions and two configurations (2026-12-28)
+
+`soak-repro.toml` for 1,500 blocks (10,000 entities, seed 1) on tmpfs, x86-64: `input`,
+`state_root` and `index_root` were the same in every block, and `content` at blocks 500, 1,000 and
+1,500, between
+
+- golemdb `681fdf1`, 4 KiB pages, pruning window 256 (the reference), and a second run of it;
+- golemdb `ff5bf17`, same settings;
+- golemdb `681fdf1`, 16 KiB pages, no pruning.
+
+State root at block 1,500: `ad511a5fd74971004ccc14855adf13120c4dc943b0f91e0154545dda0c08941d`.
+Not yet run: another machine, another CPU architecture, `blake3`, long runs.
 
 ### `681fdf1` against `ff5bf17` (2026-12-28)
 

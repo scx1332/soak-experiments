@@ -8,6 +8,7 @@ use golemdb_api::{Api, BranchId, Budget, Database, QueryOp, RecordOp};
 use crate::filters::{NO_CELLS, expires_at};
 use crate::keys::Keys;
 use crate::live::Live;
+use crate::trace::Digest;
 
 pub struct Purge {
     /// Most entities deleted per block.
@@ -31,6 +32,7 @@ impl Purge {
     /// cursor moves past it only when that list held the whole expiry block.
     /// With `offset_paging`, further pages of the same committed list are read
     /// with `offset` while budget remains.
+    #[expect(clippy::too_many_arguments)]
     pub fn run(
         &self,
         db: &Database,
@@ -39,6 +41,7 @@ impl Purge {
         cursor: &mut u64,
         live: &mut Live,
         keys: &Keys,
+        input: &mut Digest,
     ) -> Result<Purged> {
         let mut budget = self.limit;
         let mut out = Purged::default();
@@ -80,6 +83,7 @@ impl Purge {
                     (db.delete(branch, RecordOp::delete(record.key, Budget::Unlimited)))
                         .into_result()
                         .with_context(|| format!("purging entity {n}"))?;
+                    input.delete(record.key);
                     live.remove(n)?;
                     budget -= 1;
                     out.entities += 1;

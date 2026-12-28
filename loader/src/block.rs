@@ -17,6 +17,7 @@ use crate::population::{self, Lifetime};
 use crate::purge::Purge;
 use crate::shape::Shape;
 use crate::state::{State, Totals};
+use crate::trace::Digest;
 
 /// Draws for an update, extend or delete target before the operation is skipped.
 const PICK_ATTEMPTS: usize = 8;
@@ -28,7 +29,6 @@ const EXTEND_HORIZON: u64 = 3;
 /// The per-block workload, from the configuration.
 pub struct Workload {
     seed: u64,
-    pruning_window: u64,
     target: u64,
     fill_rate: u64,
     max_creates: u64,
@@ -46,7 +46,6 @@ impl Workload {
         let o = &config.operations;
         Self {
             seed: config.seed,
-            pruning_window: config.database.pruning_window.unwrap_or(0),
             target: config.population.target_entities,
             fill_rate: config.population.fill_rate,
             max_creates: config.max_creates_per_block(),
@@ -74,6 +73,9 @@ pub struct BlockReport {
     pub seal: Duration,
     pub commit: Duration,
     pub state_root: [u8; 32],
+    pub index_root: [u8; 32],
+    /// The digest of the block's operations, in the order they were applied.
+    pub input: String,
 }
 
 impl BlockReport {
@@ -105,6 +107,7 @@ impl Loader<'_> {
         let block = self.state.block + 1;
         let db = self.db;
         let branch = db.begin()?;
+        let mut input = Digest::default();
         let start = Instant::now();
         let purged = (self.workload.purge)
             .run(
@@ -114,6 +117,7 @@ impl Loader<'_> {
                 &mut self.state.purge_cursor,
                 &mut self.live,
                 &self.keys,
+                &mut input,
             )
             .with_context(|| format!("purge in block {block}"))?;
         let purge = start.elapsed();
@@ -125,7 +129,6 @@ impl Loader<'_> {
         let mut rng = ChaCha8Rng::seed_from_u64(splitmix(self.workload.seed ^ splitmix(block)));
         let ops = self.plan(block, &mut rng, &mut counts)?;
         self.state.block = block;
-        self.state.pruning_window = self.workload.pruning_window;
         self.state.next_n = self.live.next();
         self.state.base_n = self.live.base();
         self.state.live = self.live.count();
@@ -135,6 +138,13 @@ impl Loader<'_> {
         } else {
             Op::Patch(self.state.patch())
         };
+        for op in ops.iter().chain([&state]) {
+            match op {
+                Op::Create(op) => input.create(op),
+                Op::Patch(op) => input.patch(op),
+                Op::Delete(op) => input.delete(op.record_key()),
+            }
+        }
 
         let start = Instant::now();
         for op in ops.into_iter().chain([state]) {
@@ -169,6 +179,8 @@ impl Loader<'_> {
             seal,
             commit: commit_time,
             state_root: sealed.state_root,
+            index_root: sealed.index_root,
+            input: input.finish(),
         })
     }
 

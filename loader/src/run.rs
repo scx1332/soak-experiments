@@ -15,7 +15,7 @@ use golemdb_api::{
 use golemdb_storage::Store;
 use golemdb_storage_mdbx::MdbxStore;
 
-use crate::block::{Loader, Workload};
+use crate::block::{BlockReport, Loader, Workload};
 use crate::checks::{self, History};
 use crate::config::Config;
 use crate::files::{Outputs, prepare_db_dir};
@@ -31,6 +31,7 @@ use crate::space;
 use crate::state::State;
 use crate::summary::{self, Previous, Summary};
 use crate::sys;
+use crate::trace::{self, Line, Trace, Writer};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -49,6 +50,8 @@ pub struct Options {
     pub db_dir: PathBuf,
     pub out: PathBuf,
     pub start: Start,
+    /// A trace every block must match.
+    pub expect: Option<PathBuf>,
     pub fail_on_growth: bool,
 }
 
@@ -65,6 +68,12 @@ pub fn run(options: &Options) -> Result<ExitCode> {
         signal_hook::flag::register_conditional_shutdown(signal, 130, Arc::clone(&stop))?;
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
+    // Read first: a bad path must not cost the database `--fresh` deletes.
+    let expected = options.expect.as_deref().map(Trace::read).transpose()?;
+    if let Some(expected) = &expected {
+        let workload = trace::workload_id(&config)?;
+        expected.same_workload(&workload).context("--expect")?;
+    }
     let resume = options.start == Start::Resume;
     prepare_db_dir(&options.db_dir, options.start)?;
     std::fs::create_dir_all(&options.out)
@@ -80,14 +89,17 @@ pub fn run(options: &Options) -> Result<ExitCode> {
         println!("stopped during the rebuild; nothing was written");
         return Ok(ExitCode::SUCCESS);
     };
+    let head = state.block;
+    let previous = resume.then(|| Previous::read(&options.out)).flatten();
+    let old_window = previous.as_ref().map_or(0, Previous::pruning_window);
     let window = config.database.pruning_window;
     let history = window.map(|window| History {
         window,
-        // Widened on restart: the old window's floor holds until the new one catches up.
-        strict_from: state.block + window.saturating_sub(state.pruning_window),
+        // Widened on restart: the old window's floor holds until the new one
+        // catches up. Without a summary the old window is unknown.
+        strict_from: head + window.saturating_sub(old_window),
     });
-    let head = state.block;
-    let previous = resume.then(|| Previous::read(&options.out)).flatten();
+    let trace = Writer::open(&options.out, &config, db.info(), head, resume, expected)?;
     let growth = growth_tracker(&config, &state, previous.as_ref());
     let previous = previous.filter(|p| p.head == head);
     let mut soak = Soak {
@@ -104,6 +116,8 @@ pub fn run(options: &Options) -> Result<ExitCode> {
             live,
         },
         outputs: Outputs::open(&options.out, resume)?,
+        trace,
+        mismatch: None,
         growth,
         window: Window::new(head + 1, counters(&store)?),
         latest: None,
@@ -113,11 +127,13 @@ pub fn run(options: &Options) -> Result<ExitCode> {
         started_unix_ms: metrics::unix_ms(),
         first_started_unix_ms: (previous.as_ref())
             .map_or_else(metrics::unix_ms, |p| p.first_started_unix_ms),
-        state_root: previous.map(|p| p.state_root).unwrap_or_default(),
+        state_root: summary::hex(&db.info().state_root),
         checks_run: 0,
         checked_at: None,
         progress: (Instant::now(), head),
     };
+    // Before any block: a resume after a kill learns this run's pruning window.
+    soak.write_summary("running", None, None)?;
     let outcome = if resume { soak.checks() } else { Ok(()) };
     let outcome = outcome.and_then(|()| soak.blocks());
     soak.finish(outcome)
@@ -176,6 +192,8 @@ enum Stopped {
     MaxDuration,
     LowDisk,
     Growing,
+    ExpectedEnd,
+    Mismatch,
 }
 
 impl Stopped {
@@ -186,6 +204,8 @@ impl Stopped {
             Stopped::MaxDuration => "max_duration",
             Stopped::LowDisk => "min_free_disk",
             Stopped::Growing => "growing",
+            Stopped::ExpectedEnd => "expected_end",
+            Stopped::Mismatch => "mismatch",
         }
     }
 }
@@ -198,6 +218,9 @@ struct Soak<'a> {
     store: &'a MdbxStore,
     loader: Loader<'a>,
     outputs: Outputs,
+    trace: Writer,
+    /// How the last block differs from the expected trace.
+    mismatch: Option<String>,
     growth: Growth,
     window: Window,
     latest: Option<Row>,
@@ -236,6 +259,10 @@ impl Soak<'_> {
             self.window.add(&report);
             let head = report.block;
             let aux = Instant::now();
+            self.mismatch = self.record(&report)?;
+            if self.mismatch.is_some() {
+                return Ok(Stopped::Mismatch);
+            }
             if head.is_multiple_of(m.checks_every) {
                 self.checks()?;
             }
@@ -255,6 +282,33 @@ impl Soak<'_> {
         }
     }
 
+    /// The block's trace line; returns how it differs from the expected one.
+    fn record(&mut self, report: &BlockReport) -> Result<Option<String>> {
+        let block = report.block;
+        let config = &self.config.trace;
+        let last =
+            self.config.stop.max_commits == Some(block) || self.trace.expected_end() == Some(block);
+        let content = self.trace.expects_content(block)
+            || (config.content_every > 0 && (last || block.is_multiple_of(config.content_every)));
+        // With `--expect` every block is compared, so every block is recorded.
+        let due = last || block.is_multiple_of(config.every) || self.options.expect.is_some();
+        if !content && !due {
+            return Ok(None);
+        }
+        let loader = &self.loader;
+        let line = Line {
+            input: report.input.clone(),
+            state_root: summary::hex(&report.state_root),
+            index_root: summary::hex(&report.index_root),
+            content: if content {
+                trace::content(loader.db, &loader.keys, &loader.live)?
+            } else {
+                String::new()
+            },
+        };
+        self.trace.push(block, &line)
+    }
+
     fn stop_condition(&self, deadline: Option<Instant>) -> Result<Option<Stopped>> {
         let stop = &self.config.stop;
         Ok(if self.stop.load(Ordering::Relaxed) {
@@ -264,6 +318,8 @@ impl Soak<'_> {
             .is_some_and(|max| self.loader.state.block >= max)
         {
             Some(Stopped::MaxCommits)
+        } else if (self.trace.expected_end()).is_some_and(|end| self.loader.state.block >= end) {
+            Some(Stopped::ExpectedEnd)
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
             Some(Stopped::MaxDuration)
         } else if (sys::free_disk_bytes(&self.options.db_dir)? as f64)
@@ -457,7 +513,8 @@ impl Soak<'_> {
     fn finish(mut self, outcome: Result<Stopped>) -> Result<ExitCode> {
         let outcome = outcome.and_then(|stopped| {
             let head = self.loader.state.block;
-            if head > 0 && self.checked_at != Some(head) {
+            // After a mismatch the checks may fail too and would hide it.
+            if head > 0 && self.checked_at != Some(head) && stopped != Stopped::Mismatch {
                 self.checks()?;
             }
             if self.window.commits() > 0 {
@@ -467,7 +524,7 @@ impl Soak<'_> {
         });
         match outcome {
             Ok(stopped) => {
-                self.write_summary("stopped", Some(stopped.as_str()), None)?;
+                self.write_summary("stopped", Some(stopped.as_str()), self.mismatch.clone())?;
                 if self.progress.1 != self.loader.state.block {
                     self.print_progress();
                 }
@@ -477,10 +534,15 @@ impl Soak<'_> {
                     self.loader.state.block,
                     self.growth.verdict.as_str()
                 );
-                Ok(if stopped == Stopped::Growing {
-                    ExitCode::from(2)
-                } else {
-                    ExitCode::SUCCESS
+                if let Some(mismatch) = &self.mismatch {
+                    println!("MISMATCH: {mismatch}; the database is kept");
+                } else if self.options.expect.is_some() {
+                    println!("every block recorded in both traces matches --expect");
+                }
+                Ok(match stopped {
+                    Stopped::Growing => ExitCode::from(2),
+                    Stopped::Mismatch => ExitCode::from(trace::DIFFERENT),
+                    _ => ExitCode::SUCCESS,
                 })
             }
             Err(error) => {

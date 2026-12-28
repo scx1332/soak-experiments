@@ -274,7 +274,10 @@ fn the_pruning_window_may_change_on_resume() {
     ok(&run.run(&with_window(100, 16), &[]));
     for (max_commits, window) in [(200, 40), (260, 8), (300, 16)] {
         ok(&run.run(&with_window(max_commits, window), &["--resume"]));
-        assert_eq!(run.summary()["state"]["pruning_window"], window);
+        assert_eq!(
+            run.summary()["config"]["database"]["pruning_window"],
+            window
+        );
     }
     let lines = run.lines("checks.csv");
     let history_at = |commit: &str| {
@@ -287,4 +290,106 @@ fn the_pruning_window_may_change_on_resume() {
     assert_eq!(history_at("150"), 1);
     assert_eq!(history_at("200"), 2);
     checks_passed(&run);
+}
+
+/// Everything of a trace but its comments, which name the node's settings.
+fn blocks(run: &Run) -> Vec<String> {
+    let lines = run.lines("trace.csv").into_iter();
+    lines.filter(|line| !line.starts_with('#')).collect()
+}
+
+fn compare(a: &Run, b: &Run) -> Output {
+    let trace = |run: &Run| run.dir.join("out/trace.csv");
+    let mut command = Command::new(BIN);
+    command.arg("compare").arg(trace(a)).arg(trace(b));
+    command.output().unwrap()
+}
+
+/// Page size, pruning, pacing, queries, a kill and a resume are the node's
+/// business: the trace of the same workload is the same to the byte.
+#[test]
+fn other_settings_and_a_kill_give_the_same_trace() {
+    let root = tempfile::Builder::new()
+        .prefix("golemdb-soak-e2e")
+        .tempdir_in(std::env::temp_dir())
+        .unwrap();
+    let trace = "\n[trace]\ncontent_every = 50\n[stop]";
+    let reference = Run::new(root.path(), "reference");
+    let base = config(TARGET, 0).replace("\n[stop]", trace);
+    ok(&reference.run(&base, &[]));
+    let expected = blocks(&reference);
+    assert_eq!(expected.len() as u64, TARGET + 2, "header, genesis, blocks");
+    let with_content = expected.iter().filter(|l| !l.ends_with(','));
+    assert_eq!(with_content.count(), 1 + 6, "header, every 50 blocks");
+
+    let other = Run::new(root.path(), "other");
+    let changed = |bps| {
+        config(TARGET, bps)
+            .replace("\n[stop]", trace)
+            .replace("pruning_window = 16", "page_size = 16384")
+            .replace("queries_every = 100", "queries_every = 7")
+    };
+    let mut child = other.spawn(&changed(100), &[]);
+    other.wait("60 blocks", |run| run.lines("trace.csv").len() > 70);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // A line the crash cut short.
+    let path = other.dir.join("out/trace.csv");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("299,abc");
+    std::fs::write(&path, text).unwrap();
+    let reference_trace = reference.dir.join("out/trace.csv");
+    let expect = ["--resume", "--expect", reference_trace.to_str().unwrap()];
+    ok(&other.run(&changed(0), &expect));
+
+    // A kill between the commit and its line may lose that one line.
+    let found = blocks(&other);
+    assert!(found.len() + 1 >= expected.len(), "{}", found.len());
+    assert!(found.iter().all(|line| expected.contains(line)));
+    let output = compare(&reference, &other);
+    ok(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SAME up to block 300"));
+}
+
+#[test]
+fn a_run_stops_at_the_first_block_that_differs_from_the_expected_trace() {
+    let root = tempfile::Builder::new()
+        .prefix("golemdb-soak-e2e")
+        .tempdir_in(std::env::temp_dir())
+        .unwrap();
+    let reference = Run::new(root.path(), "reference");
+    ok(&reference.run(&config(120, 0), &[]));
+    let path = reference.dir.join("out/trace.csv");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let tampered: String = (text.lines())
+        .map(|line| {
+            let mut cells: Vec<String> = line.split(',').map(str::to_owned).collect();
+            if cells[0] == "77" {
+                cells[2] = "00".repeat(32);
+            }
+            cells.join(",") + "\n"
+        })
+        .collect();
+    std::fs::write(&path, tampered).unwrap();
+
+    let run = Run::new(root.path(), "run");
+    let expect = ["--expect", path.to_str().unwrap()];
+    let output = run.run(&config(TARGET, 0), &expect);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("block 77 differs from --expect in state_root"),
+        "{stdout}"
+    );
+    let summary = run.summary();
+    assert_eq!(summary["stop_reason"], "mismatch");
+    assert_eq!(summary["head"], 77);
+    assert_eq!(compare(&reference, &run).status.code(), Some(3));
+
+    // Another workload is refused before `--fresh` deletes the database.
+    let other = config(TARGET, 0).replace("seed = 11", "seed = 12");
+    let output = run.run(&other, &["--fresh", expect[0], expect[1]]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workloads differ"));
+    assert!(run.dir.join("db/mdbx.dat").exists());
 }

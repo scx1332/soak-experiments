@@ -1,7 +1,8 @@
 //! The loader's state, written into the database as one record in every
 //! block and committed with it, as the Arkiv host keeps `arkiv_state`. Every
-//! value is a function of the configuration and the block number, so runs
-//! with the same configuration produce the same database.
+//! value is a function of the workload and the block number, so runs of the
+//! same workload produce the same state. Settings of this node, such as the
+//! pruning window, must stay out of it.
 
 use anyhow::{Context, Result, ensure};
 use golemdb_api::{Budget, CellValue, Record, RecordOp, op};
@@ -10,7 +11,7 @@ use serde::Serialize;
 use crate::keys::STATE_KEY;
 
 /// Bumped when the record's meaning changes; older records are refused.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct State {
@@ -29,8 +30,6 @@ pub struct State {
     pub fill_end: u64,
     /// The latest expiry block ever set; a rebuild reads up to it.
     pub max_expiry: u64,
-    /// The pruning window in use when this block was written; 0 for none.
-    pub pruning_window: u64,
     pub totals: Totals,
 }
 
@@ -57,7 +56,7 @@ impl Totals {
 }
 
 impl State {
-    fn cells(&self) -> [(&'static str, u64); 16] {
+    fn cells(&self) -> [(&'static str, u64); 15] {
         let t = &self.totals;
         [
             ("format", FORMAT),
@@ -69,7 +68,6 @@ impl State {
             ("live", self.live),
             ("fillEnd", self.fill_end),
             ("maxExpiry", self.max_expiry),
-            ("pruningWindow", self.pruning_window),
             ("created", t.created),
             ("updated", t.updated),
             ("extended", t.extended),
@@ -117,7 +115,6 @@ impl State {
             live: get("live")?,
             fill_end: get("fillEnd")?,
             max_expiry: get("maxExpiry")?,
-            pruning_window: get("pruningWindow")?,
             totals: Totals {
                 created: get("created")?,
                 updated: get("updated")?,
@@ -166,7 +163,6 @@ mod tests {
             live: 117,
             fill_end: 2,
             max_expiry: 400,
-            pruning_window: 64,
             totals: Totals {
                 created: 120,
                 deleted: 3,
