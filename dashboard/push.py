@@ -131,11 +131,54 @@ def read_summary(out):
     }
 
 
-def whole_lines(path, offset):
+class Storage:
+    """MDBX's page counts, which the loader writes to windows.csv and
+    tables.csv between two blocks. Rows: block, part, first block it counts
+    from (only for `written`), entries, depth, pages."""
+
+    CHUNK = 1 << 17
+
+    def __init__(self, out):
+        self.files = out / "windows.csv", out / "tables.csv"
+        self.columns, self.offsets, self.next = [None, None], [0, 0], [0, 0]
+
+    def rows(self):
+        """What the server does not have yet; `sent` moves on."""
+        found = []
+        for i, path in enumerate(self.files):
+            text = whole_lines(path, self.offsets[i], self.CHUNK)
+            self.next[i] = self.offsets[i] + len(text)
+            for line in text.splitlines():
+                cells = line.split(",")
+                if cells[0] in ("commit", "commit_from"):
+                    self.columns[i] = cells
+                    continue
+                row = dict(zip(self.columns[i], cells))
+                found += self.table(row) if i else self.window(row)
+        return found
+
+    def sent(self):
+        self.offsets = list(self.next)
+
+    def window(self, row):
+        block, since = int(row["commit_to"]), int(row["commit_from"])
+        allocated, free = int(row["pages_allocated"]), int(row["pages_free"])
+        page = int(row["in_use_bytes"]) // (allocated - free)
+        yield [block, "file", None, None, None, int(row["file_bytes"]) // page]
+        yield [block, "allocated", None, None, None, allocated]
+        yield [block, "free", None, None, None, free]
+        yield [block, "written", since, None, None, int(row["mdbx_written_bytes"]) // page]
+
+    def table(self, row):
+        number = lambda text: int(text) if text else None
+        yield [int(row["commit"]), row["table"], None, number(row["entries"]), number(row["depth"]), int(row["pages"])]
+
+
+def whole_lines(path, offset, limit=CHUNK):
     try:
         with path.open("rb") as file:
             file.seek(offset)
-            data = file.read(CHUNK)
+            data = file.read(limit)
     except FileNotFoundError:
         return ""
     return data[: data.rfind(b"\n") + 1].decode("ascii")
@@ -155,7 +198,7 @@ def main():
     args = parser.parse_args()
     throttle = Throttle(args.cgroup, args.ahead) if args.cgroup else None
     updated = time.monotonic()
-    disk = None
+    disk = storage = None
     token = args.token_file.read_text().strip()
     offset, wait = 0, args.every
     while True:
@@ -174,6 +217,8 @@ def main():
             disk = DiskUse(args.pid, args.db)
         summary["disk_io"] = disk.total() if disk else None
         body["summary"] = summary
+        storage = storage or Storage(args.out)
+        body["storage"] = storage.rows()
         request = urllib.request.Request(
             args.url.rstrip("/") + "/ingest",
             json.dumps(body).encode(),
@@ -183,6 +228,8 @@ def main():
             with urllib.request.urlopen(request, timeout=30) as response:
                 answer = json.load(response)
                 offset, wait = answer["offset"], args.every
+            if answer.get("storage"):
+                storage.sent()
             if throttle:  # without an answer the last limit stays
                 now = time.monotonic()
                 throttle.update(answer.get("ahead", 0), now - updated)
@@ -201,7 +248,7 @@ def main():
         else:
             if len(text) > CHUNK // 2:
                 continue
-            if not text and summary["status"] != "running":
+            if not text and not body["storage"] and summary["status"] != "running":
                 print("the run has ended and everything is sent")
                 return
         time.sleep(wait)

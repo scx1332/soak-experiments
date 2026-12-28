@@ -66,6 +66,7 @@ dt { color: var(--muted); } dd { margin: 0; text-align: right; overflow-wrap: an
 .plot svg { display: block; width: 100%; height: 170px; }
 .plot text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .scroll { overflow-x: auto; }
+#storage-card h3 { font-size: 13px; font-weight: 600; margin: 20px 0 4px; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--muted); font-weight: 500; }
@@ -110,6 +111,14 @@ details { margin-top: 12px; font-size: 13px; } summary { cursor: pointer; color:
       <div class="plots" id="history"></div>
       <details><summary>Show as a table</summary><div class="scroll"><table id="history-table"></table></div></details>
       <p class="small muted">CPU: 100% is one full core. SSD: the hottest drive of the machine. Disk totals: what the drive under the database has read and written since the test started, so other programs on that drive count too. Data already in memory is not read again.</p>
+    </section>
+    <section class="card" id="storage-card">
+      <h2>Database file (MDBX)</h2>
+      <p id="storage-result"></p>
+      <div class="scroll"><table id="storage-checks"></table></div>
+      <h3 id="storage-title"></h3>
+      <div class="scroll"><table id="storage-tables"></table></div>
+      <p class="small muted">Counted by the test between two blocks, so every machine counts at the same block. Compared between machines with the same page size, pruning window and golemdb version. Equal counts are a strong sign, not proof, that the files are laid out the same.</p>
     </section>
     <section class="card" id="blocks-card">
       <h2 id="blocks-title"></h2>
@@ -189,6 +198,7 @@ function verdict() {
   }
   const skipped = others.length - comparable.length;
   if (skipped && comparable.length) detail += ` ${plural(skipped, "run")} left out: different workload settings.`;
+  if (data.storage.first && !different.length) detail += ` The page counts of the database files differ from block ${fmt.format(data.storage.first.block)} (see below).`;
   $("icon").className = kind; $("icon").textContent = icon;
   $("headline").textContent = headline; $("detail").textContent = detail;
   document.title = (kind === "bad" ? "✕ " : kind === "good" ? "✓ " : "") + "golemdb long-running test";
@@ -395,6 +405,42 @@ function blocks() {
   $("blocks").replaceChildren(head, ...rows);
 }
 
+const PARTS = { file: "file size", allocated: "pages allocated", free: "free pages", written: "pages written", other: "MDBX's own pages", unused: "unused space at the end" };
+function mark(state) {
+  if (state === null) return ["not compared"];
+  const icon = el("b", {}, state ? "✓ " : "▲ "); icon.style.color = state ? "var(--good)" : "var(--warning)";
+  return [icon, state ? "same" : "different"];
+}
+function storage() {
+  const s = data.storage, runs = data.runs.filter(r => s.runs.includes(r.id));
+  $("storage-card").hidden = !s.latest.length;
+  if (!s.latest.length) return;
+  const pageSize = Number(runs[0].page_size);
+  $("storage-result").replaceChildren(...(s.first ? [...mark(false).slice(0, 1), `Page counts differ from block ${fmt.format(s.first.block)}: ${s.first.parts.map(p => PARTS[p] ?? p).join(", ")}. The stored data can still be the same.`]
+    : s.checks ? [...mark(true).slice(0, 1), `Same page counts on ${runs.map(label).join(" and ")} in ${s.checks === 1 ? "the one check" : `all ${fmt.format(s.checks)} checks`} so far, last at block ${fmt.format(s.last)}`]
+    : ["Nothing to compare yet: it needs two machines with the same settings at the same block."]));
+  // One value when all machines agree, otherwise each machine's own.
+  const value = (part, index, show = fmt.format) => {
+    const found = runs.filter(r => part?.[r.id]?.[index] != null).map(r => [r, part[r.id][index]]);
+    if (!found.length) return "";
+    return found.every(([, v]) => v === found[0][1]) ? show(found[0][1]) : found.map(([r, v]) => `${label(r)}: ${show(v)}`).join(", ");
+  };
+  const size = v => bytes(v * pageSize);
+  const row = cells => el("tr", {}, ...cells.map(c => el("td", {}, ...[c].flat())));
+  const head = names => el("tr", {}, ...names.map(n => el("th", {}, n)));
+  const state = check => check.compared ? !check.different.length : null;
+  $("storage-checks").replaceChildren(head(["Block", "Result", "File size", "Pages allocated", "Free pages", "Pages written since the last check"]),
+    ...s.latest.map(c => row([fmt.format(c.block), mark(state(c)), value(c.parts.file, 3, size), value(c.parts.allocated, 3), value(c.parts.free, 3), value(c.parts.written, 3)])));
+  const t = s.tables;
+  $("storage-title").hidden = !t; $("storage-title").textContent = t ? `Tables at block ${fmt.format(t.block)}` : "";
+  const several = part => Object.keys(part).length > 1;
+  const names = t ? Object.keys(t.parts).filter(n => Object.values(t.parts[n]).some(v => v[1] != null)) : [];
+  $("storage-tables").replaceChildren(...(t ? [head(["Table", "Result", "Entries", "Tree depth", "Pages", "Size"]), ...[...names.sort(), ...["other", "unused"].filter(n => t.parts[n])].map(n => {
+    const part = t.parts[n];
+    return row([names.includes(n) ? n : PARTS[n][0].toUpperCase() + PARTS[n].slice(1), mark(several(part) ? !t.different.includes(n) : null), value(part, 1), value(part, 2), value(part, 3), value(part, 3, size)]);
+  })] : []));
+}
+
 function problem(text) { $("problem").hidden = !text; $("problem").textContent = text ?? ""; }
 async function get(path) {
   const response = await fetch(location.origin + path, { cache: "no-store" });
@@ -412,7 +458,7 @@ async function refresh() {
     }
     data = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
     problem(null); $("content").hidden = false;
-    verdict(); machines(); chart(); blocks();
+    verdict(); machines(); chart(); storage(); blocks();
     await history(chosen);
     const first = data.runs[0];
     $("footer").textContent = `Seed ${first.seed}${first.hash ? `, ${first.hash}` : ""}, workload ${first.workload.slice(0, 12)}. Started ${new Date(first.started * 1000).toLocaleString()}. Updated ${new Date().toLocaleTimeString()}.`;

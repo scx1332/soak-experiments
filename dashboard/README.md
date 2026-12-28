@@ -48,6 +48,14 @@ SSD temperature in °C, bytes read and written by the drive under the database s
 started). Values that were not recorded yet at the time are NULL. The panel draws them from
 `/api/history?name=<test>&minutes=<n>` (0: the whole test).
 
+The table `storage` keeps MDBX's page counts per run and block: file size, pages allocated, free
+and written (every `window_commits` blocks), and entries, tree depth and pages of every table
+(every `tables_every` blocks). The loader reads them between two blocks, so runs with the same
+settings count at the same blocks and are compared there. `since` is the first block `written`
+counts from. A difference is shown as a warning: it means the files are laid out differently, for
+instance after a restart of one machine, not that their data differs. For a full comparison of two
+stopped databases see `loader/tools/dbfile.py`.
+
 The disk totals come from the drive's counters in `/sys/dev/block/*/stat`, not from `write_bytes`
 in `/proc/<pid>/io`: on Linux 7.0 that was 18 times too high (large folios are counted whole).
 Other programs on the same drive are included.

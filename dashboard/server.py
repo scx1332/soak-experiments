@@ -29,6 +29,7 @@ WIDTHS = (16, 32, 32)  # bytes of input, state_root, index_root
 RECORD = sum(WIDTHS)
 MAX_BODY = 4 << 20
 MAX_TRACE = 4 << 30
+MAX_ROWS = 20_000  # of page counts in one request
 MAX_GAP = 100_000  # blocks a trace may skip
 IO = ("process", "read", "written")
 STALE = 45  # seconds without data before a running test counts as silent
@@ -313,6 +314,11 @@ class Metrics:
                 cpu_limit REAL, cpu_used REAL, ahead INTEGER,
                 PRIMARY KEY (run, time)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS storage (
+                run INTEGER NOT NULL REFERENCES runs (id), block INTEGER NOT NULL, part TEXT NOT NULL,
+                since INTEGER, entries INTEGER, depth INTEGER, pages INTEGER NOT NULL,
+                PRIMARY KEY (run, block, part)
+            ) WITHOUT ROWID;
         """)
         have = {row[1] for row in self.db.execute("PRAGMA table_info(samples)")}
         for name, kind in self.ADDED.items():
@@ -361,6 +367,60 @@ class Metrics:
             [run, round(at, 1), *map(plain, values.values())],
         )
 
+    def add_storage(self, run, rows):
+        self.db.execute("BEGIN")
+        try:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO storage (run, block, part, since, entries, depth, pages) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(run, *row) for row in rows],
+            )
+        except sqlite3.Error:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def storage(self, test, runs):
+        """Compares the page counts of these runs at every block that at least
+        two of them have, and returns the newest ones."""
+        blocks, checks, first = {}, 0, None
+        for run in runs:
+            rows = self.db.execute(
+                "SELECT block, part, since, entries, depth, pages FROM storage WHERE run = "
+                "(SELECT id FROM runs WHERE test = ? AND machine = ? AND started = ?)",
+                (test, run.machine, run.started / 1000),
+            )
+            for block, part, *values in rows:
+                blocks.setdefault(block, {}).setdefault(part, {})[run.folder.name] = values
+        latest, tables = [], None
+        for block in sorted(blocks):
+            parts, compared, different = blocks[block], False, []
+            for part, by_run in parts.items():
+                values = list(by_run.values())
+                # Pages written since different blocks say nothing.
+                if len(values) < 2 or len({v[0] for v in values}) > 1:
+                    continue
+                compared = True
+                if any(v != values[0] for v in values):
+                    different.append(part)
+            checks += compared
+            if different and first is None:
+                first = {"block": block, "parts": sorted(different)}
+            entry = {"block": block, "compared": compared, "different": sorted(different), "parts": parts}
+            latest = latest[-9:] + [entry]
+            if any(v[1] is not None for by_run in parts.values() for v in by_run.values()):
+                if compared or tables is None or not tables["compared"]:
+                    tables = entry
+        last = max((b["block"] for b in latest if b["compared"]), default=None)
+        return {
+            "runs": [run.folder.name for run in runs],
+            "checks": checks,
+            "last": last,
+            "first": first,
+            "latest": latest[::-1],
+            "tables": tables,
+        }
+
     def history(self, test, minutes):
         """The runs' values over the last minutes before the newest sample (0:
         all), as means over up to POINTS equal steps of time."""
@@ -397,6 +457,14 @@ class Metrics:
         ).fetchone()
 
 
+def page_count(row):
+    """Block, part, first block counted, entries, depth, pages."""
+    if not (isinstance(row, list) and len(row) == 6 and isinstance(row[1], str) and NAME.fullmatch(row[1])):
+        return False
+    numbers, needed = (row[0], *row[2:]), (row[0], row[5])
+    return None not in needed and all(n is None or (type(n) is int and 0 <= n < 1 << 63) for n in numbers)
+
+
 def plain(value):
     """Senders choose some values: only what SQLite can hold is stored."""
     if isinstance(value, int) and not -(1 << 63) <= value < 1 << 63:
@@ -407,7 +475,7 @@ def plain(value):
 class Store:
     def __init__(self, root: Path):
         self.root, self.lock = root, threading.Lock()
-        self.tests, self.pairs = {}, {}
+        self.tests, self.pairs, self.storage = {}, {}, {}
         for folder in sorted(root.glob("*/*@*")):
             try:
                 self.tests.setdefault(folder.parent.name, {})[folder.name] = Run(folder)
@@ -437,11 +505,24 @@ class Store:
 
     def record(self, test, run):
         runs, views = self.compared(test)
+        own = None
         for view in views:  # all of them: this run's blocks may complete a comparison
             reference = None if view is views[0] else views[0]["machine"]
             row = self.metrics.save(test, view, reference)
             if view["id"] == run.folder.name:
                 self.metrics.sample(row, test, view, self.ahead(test, run))
+                own = row
+        return own
+
+    def page_counts(self, test):
+        """Only runs with the settings of the first one lay out their file alike."""
+        if test not in self.storage:
+            runs = sorted(self.tests[test].values(), key=lambda r: (r.started, r.machine))
+            keys = ("workload", "golemdb", "page_size", "pruning_window")
+            settings = [[run.header.get(k) for k in keys] for run in runs]
+            alike = [run for run, own in zip(runs, settings) if own == settings[0]]
+            self.storage[test] = self.metrics.storage(test, alike)
+        return self.storage[test]
 
     def ahead(self, test, run):
         """Blocks between this run and the slowest one still going. Runs that
@@ -462,6 +543,9 @@ class Store:
             raise Refused(400, "`started` and `offset` must be integers")
         if not (isinstance(text, str) and text.isascii() and isinstance(summary, dict)):
             raise Refused(400, "bad `trace` or `summary`")
+        storage = body.get("storage") or []
+        if not (isinstance(storage, list) and len(storage) <= MAX_ROWS and all(map(page_count, storage))):
+            raise Refused(400, "bad `storage`")
         if text and not text.endswith("\n"):
             raise Refused(400, "`trace` must hold whole lines")
         with self.lock:
@@ -476,15 +560,25 @@ class Store:
                 raise Refused(409, "send from `offset`", offset=run.size)
             if run.size + len(text) > MAX_TRACE:
                 raise Refused(413, "the trace is too large")
-            before = run.meta["summary"].get("status")
+            before, known = run.meta["summary"].get("status"), bool(run.header)
             run.append(text, summary)
+            if run.header and not known:
+                self.storage.pop(test, None)
             due = self.metrics.due.get((test, name), 0)
             if run.header and (time.time() >= due or summary.get("status", before) != before):
                 try:
                     self.record(test, run)
                 except sqlite3.Error as error:  # the comparison goes on without it
                     print(f"metrics: {error}", file=sys.stderr, flush=True)
-            return {"offset": run.size, "ahead": self.ahead(test, run)}
+            stored = False
+            if run.header and storage:
+                try:
+                    self.metrics.add_storage(self.record(test, run), storage)
+                    self.storage.pop(test, None)
+                    stored = True
+                except sqlite3.Error as error:  # it is sent again
+                    print(f"page counts: {error}", file=sys.stderr, flush=True)
+            return {"offset": run.size, "ahead": self.ahead(test, run), "storage": stored}
 
     def history(self, name, minutes):
         if not (minutes.isdecimal() and len(minutes) < 8):
@@ -523,7 +617,8 @@ class Store:
                 for block in range(end, max(end - 10, -1), -1):
                     rows = [r.values(block) for r in runs]
                     blocks.append({"block": block, "runs": rows})
-            return {"name": name, "now": time.time(), "runs": views, "blocks": blocks}
+            storage = self.page_counts(name)
+            return {"name": name, "now": time.time(), "runs": views, "blocks": blocks, "storage": storage}
 
 
 def load_tokens(path):
