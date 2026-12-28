@@ -30,6 +30,7 @@ RECORD = sum(WIDTHS)
 MAX_BODY = 4 << 20
 MAX_TRACE = 4 << 30
 MAX_GAP = 100_000  # blocks a trace may skip
+IO = ("process", "read", "written")
 STALE = 45  # seconds without data before a running test counts as silent
 METRICS_EVERY = 10  # seconds between rows of a run in metrics.sqlite
 META_EVERY = 5  # seconds between writes of a run's meta.json
@@ -118,6 +119,7 @@ class Run:
         ended = summary.get("status") != self.meta["summary"].get("status")
         if summary:
             self.meta["summary"] = summary
+            self.add_io(summary.get("disk_io"))
         if text:
             self.sample([round(now, 1), max(self.last, 0)])
         if not ended and now - self.saved < META_EVERY:
@@ -126,6 +128,23 @@ class Run:
         tmp = self.folder / "meta.json.tmp"
         tmp.write_text(json.dumps(self.meta))
         tmp.replace(self.folder / "meta.json")
+
+    def add_io(self, io):
+        """Disk totals of the whole run: a process counts from its own start,
+        so what earlier ones (before a resume) did is added."""
+        if not (isinstance(io, dict) and all(type(io.get(k)) is int for k in IO)):
+            return
+        total = self.meta.setdefault("disk", {"process": None, "before": [0, 0], "now": [0, 0]})
+        now = [io["read"], io["written"]]
+        if io["process"] != total["process"]:
+            total["before"] = [a + b for a, b in zip(total["before"], total["now"])]
+        else:  # a restarted sender may begin a little lower
+            now = [max(a, b) for a, b in zip(now, total["now"])]
+        total["process"], total["now"] = io["process"], now
+
+    def disk(self):
+        total = self.meta.get("disk")
+        return [a + b for a, b in zip(total["before"], total["now"])] if total else [None, None]
 
     def sample(self, point):
         """Evenly spaced points for the chart, however long the run: the step
@@ -188,6 +207,10 @@ class Run:
             "live": window.get("live"),
             "cpu_limit": summary.get("cpu_limit"),
             "cpu_used": summary.get("cpu_used"),
+            "cpu_temp": summary.get("cpu_temp"),
+            "disk_temp": summary.get("disk_temp"),
+            "disk_read": self.disk()[0],
+            "disk_written": self.disk()[1],
             "platform": self.header.get("platform", "?"),
             "golemdb": self.header.get("golemdb", "?"),
             "workload": self.header.get("workload", "?"),
@@ -265,6 +288,9 @@ class Metrics:
     RUN = ("platform", "golemdb", "workload", "seed", "page_size", "pruning_window", "hash")
     STATE = ("status", "stop_reason", "error", "block", "target", "seen")
     SAMPLE = ("block", "rate", "file_bytes", "live", "cpu_limit", "cpu_used")
+    SAMPLE += ("cpu_temp", "disk_temp", "disk_read", "disk_written")
+    ADDED = {"cpu_temp": "REAL", "disk_temp": "REAL", "disk_read": "INTEGER", "disk_written": "INTEGER"}
+    HISTORY = ("cpu_used", "cpu_temp", "disk_temp", "disk_read", "disk_written")
 
     def __init__(self, path):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -288,6 +314,10 @@ class Metrics:
                 PRIMARY KEY (run, time)
             ) WITHOUT ROWID;
         """)
+        have = {row[1] for row in self.db.execute("PRAGMA table_info(samples)")}
+        for name, kind in self.ADDED.items():
+            if name not in have:
+                self.db.execute(f"ALTER TABLE samples ADD COLUMN {name} {kind}")
         self.due = {}
 
     def save(self, test, view, reference):
@@ -308,7 +338,7 @@ class Metrics:
         return self.upsert(row)
 
     def sample(self, run, test, view, ahead):
-        self.add(run, view["seen"], ahead, *(view[k] for k in self.SAMPLE))
+        self.add(run, view["seen"], ahead=ahead, **{k: view[k] for k in self.SAMPLE})
         self.due[test, view["id"]] = view["seen"] + METRICS_EVERY
 
     def upsert(self, row):
@@ -324,11 +354,41 @@ class Metrics:
             "SELECT id FROM runs WHERE test = ? AND machine = ? AND started = ?", where
         ).fetchone()[0]
 
-    def add(self, run, at, ahead, *values):
+    def add(self, run, at, **values):
         self.db.execute(
-            "INSERT OR IGNORE INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [run, round(at, 1), *map(plain, values), ahead],
+            f"INSERT OR IGNORE INTO samples (run, time, {', '.join(values)}) "
+            f"VALUES (?, ?{', ?' * len(values)})",
+            [run, round(at, 1), *map(plain, values.values())],
         )
+
+    def history(self, test, minutes):
+        """The runs' values over the last minutes before the newest sample (0:
+        all), as means over up to POINTS equal steps of time."""
+        runs = self.db.execute(
+            "SELECT id, machine, started FROM runs WHERE test = ? ORDER BY started, machine", (test,)
+        ).fetchall()
+        ids = ", ".join(str(run[0]) for run in runs)
+        first, last = self.db.execute(
+            f"SELECT min(time), max(time) FROM samples WHERE run IN ({ids})"
+        ).fetchone()
+        if last is None:
+            return {"from": 0, "to": 0, "runs": []}
+        first = max(first, last - minutes * 60) if minutes else first
+        step = max(METRICS_EVERY, (last - first) / POINTS)
+        means = ", ".join(f"avg({name})" for name in self.HISTORY)
+        out = []
+        for run, machine, started in runs:
+            rows = self.db.execute(
+                f"SELECT avg(time), {means} FROM samples WHERE run = ? AND time >= ? "
+                "GROUP BY CAST((time - ?) / ? AS INTEGER) ORDER BY 1",
+                (run, first, first, step),
+            ).fetchall()
+            series = {
+                name: [[round(row[0], 1), round(row[i], 1)] for row in rows if row[i] is not None]
+                for i, name in enumerate(self.HISTORY, 1)
+            }
+            out.append({"id": f"{machine}@{round(started * 1000)}", "series": series})
+        return {"from": first, "to": last, "step": step, "runs": out}
 
     def known(self, test, run):
         return self.db.execute(
@@ -364,7 +424,7 @@ class Store:
                     (test, run.machine, run.started / 1000),
                 ).fetchone()[0]
                 for at, block in run.meta["samples"]:
-                    self.metrics.add(row, at, None, block, None, None, None, None, None)
+                    self.metrics.add(row, at, block=block)
 
     def compared(self, test):
         """The runs in order and their views; the first is the reference."""
@@ -426,6 +486,14 @@ class Store:
                     print(f"metrics: {error}", file=sys.stderr, flush=True)
             return {"offset": run.size, "ahead": self.ahead(test, run)}
 
+    def history(self, name, minutes):
+        if not (minutes.isdecimal() and len(minutes) < 8):
+            raise Refused(400, "bad `minutes`")
+        with self.lock:
+            if not self.tests.get(name):
+                raise Refused(404, "no such test")
+            return self.metrics.history(name, int(minutes))
+
     def names(self):
         with self.lock:
             tests = [
@@ -485,6 +553,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.store.names()
         if url.path == "/api/test":
             return self.store.test(parse_qs(url.query).get("name", [""])[0])
+        if url.path == "/api/history":
+            query = parse_qs(url.query)
+            return self.store.history(query.get("name", [""])[0], query.get("minutes", ["0"])[0])
         raise Refused(404, "not found")
 
     def do_POST(self):

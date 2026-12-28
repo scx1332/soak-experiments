@@ -43,8 +43,14 @@ seconds, are not waited for. Without a connection the last limit stays. Set `blo
 
 `/var/lib/soak-dashboard/metrics.sqlite` keeps, for good, a row per run (`runs`: settings, status,
 error, how far it was compared, first difference) and one per run every 10 seconds (`samples`:
-block, speed, database size, entities, CPU allowed and used in % of a core, blocks ahead). For
-runs older than the database only time and block are known.
+block, speed, database size, entities, CPU allowed and used in % of a core, blocks ahead, CPU and
+SSD temperature in °C, bytes read and written by the drive under the database since the test
+started). Values that were not recorded yet at the time are NULL. The panel draws them from
+`/api/history?name=<test>&minutes=<n>` (0: the whole test).
+
+The disk totals come from the drive's counters in `/sys/dev/block/*/stat`, not from `write_bytes`
+in `/proc/<pid>/io`: on Linux 7.0 that was 18 times too high (large folios are counted whole).
+Other programs on the same drive are included.
 
 ```sh
 sudo sqlite3 -readonly /var/lib/soak-dashboard/metrics.sqlite 'SELECT test, machine, status, block, same_until FROM runs'

@@ -14,12 +14,15 @@ started again at any time: the server says where to continue.
 
 import argparse
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 CHUNK = 1 << 20
+HWMON = Path("/sys/class/hwmon")
+CPU_SENSORS = ("cpu_thermal", "coretemp", "k10temp", "zenpower")
 PERIOD = 100_000  # microseconds; the kernel hands out CPU time per period
 
 
@@ -66,6 +69,52 @@ class Throttle:
         return round((usage - last[1]) / (now - last[0]) / 10_000, 1)
 
 
+def temperature(names):
+    """The hottest of the named sensors in °C, or None."""
+    found = []
+    for sensor in HWMON.glob("hwmon*"):
+        try:
+            if (sensor / "name").read_text().strip() in names:
+                found.append(int((sensor / "temp1_input").read_text()) / 1000)
+        except (OSError, ValueError):
+            pass
+    return round(max(found), 1) if found else None
+
+
+class DiskUse:
+    """What the drive under the database has read and written since the test
+    process started. From the drive's own counters: `write_bytes` of a process
+    can be many times too high on kernels with large folios. What happened
+    before this script started is taken from the process's own count, which
+    was within 1 % of the drive's."""
+
+    def __init__(self, pid, db):
+        self.stat = None
+        try:
+            device = db.stat().st_dev
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            lines = Path(f"/proc/{pid}/io").read_text().splitlines()
+            io = {key: int(value) for key, value in (line.split(": ") for line in lines)}
+            self.process = int(fields[19]) << 22 | pid  # start time and pid
+            stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
+            read, written = self.counters(stat)
+        except (OSError, ValueError) as error:  # such as a database in memory
+            print(f"no disk totals: {error}", flush=True)
+            return
+        self.stat, self.base = stat, (read - io["read_bytes"], written - io["wchar"])
+
+    @staticmethod
+    def counters(stat):
+        fields = stat.read_text().split()
+        return int(fields[2]) * 512, int(fields[6]) * 512
+
+    def total(self):
+        if self.stat is None:
+            return None
+        read, written = (a - b for a, b in zip(self.counters(self.stat), self.base))
+        return {"process": self.process, "read": read, "written": written}
+
+
 def read_summary(out):
     try:
         s = json.loads((out / "summary.json").read_text())
@@ -100,10 +149,13 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--every", type=float, default=3, help="seconds between sends")
     parser.add_argument("--cgroup", type=Path, help="the test's cgroup: throttle it")
+    parser.add_argument("--pid", type=int, help="the test's process, for the disk totals")
+    parser.add_argument("--db", type=Path, help="its database directory, for the disk totals")
     parser.add_argument("--ahead", type=int, default=5, help="blocks ahead at which it stops")
     args = parser.parse_args()
     throttle = Throttle(args.cgroup, args.ahead) if args.cgroup else None
     updated = time.monotonic()
+    disk = None
     token = args.token_file.read_text().strip()
     offset, wait = 0, args.every
     while True:
@@ -116,6 +168,11 @@ def main():
         body = {"test": args.test, "started": started, "offset": offset, "trace": text}
         if throttle:
             summary["cpu_limit"], summary["cpu_used"] = round(throttle.limit, 1), throttle.used()
+        summary["cpu_temp"] = temperature(CPU_SENSORS)
+        summary["disk_temp"] = temperature(("nvme",))
+        if disk is None and args.pid and args.db:
+            disk = DiskUse(args.pid, args.db)
+        summary["disk_io"] = disk.total() if disk else None
         body["summary"] = summary
         request = urllib.request.Request(
             args.url.rstrip("/") + "/ingest",

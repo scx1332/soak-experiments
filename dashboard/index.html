@@ -56,8 +56,15 @@ dt { color: var(--muted); } dd { margin: 0; text-align: right; overflow-wrap: an
 #plot { position: relative; }
 #plot svg { display: block; width: 100%; height: 260px; }
 #plot text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-#tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; box-shadow: 0 2px 8px #0002; white-space: nowrap; }
-#tip div { display: flex; align-items: center; gap: 6px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; box-shadow: 0 2px 8px #0002; white-space: nowrap; }
+.tip div { display: flex; align-items: center; gap: 6px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 8px; }
+.row h2 { margin: 0; flex: 1 1 auto; }
+.plots { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 20px 24px; margin-top: 12px; }
+.plots h3 { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; height: 170px; }
+.plot text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -85,8 +92,24 @@ details { margin-top: 12px; font-size: 13px; } summary { cursor: pointer; color:
     <section class="card">
       <h2>Blocks completed over time</h2>
       <div class="legend" id="legend"></div>
-      <div id="plot"><svg role="img" aria-label="Blocks completed over time, one line per machine"></svg><div id="tip" hidden></div></div>
+      <div id="plot"><svg role="img" aria-label="Blocks completed over time, one line per machine"></svg><div id="tip" class="tip" hidden></div></div>
       <details><summary>Show as a table</summary><div class="scroll"><table id="points"></table></div></details>
+    </section>
+    <section class="card">
+      <div class="row">
+        <h2>CPU, temperature and disk</h2>
+        <label class="small muted" for="range">Show</label>
+        <select id="range">
+          <option value="30">Last 30 minutes</option>
+          <option value="360">Last 6 hours</option>
+          <option value="1440">Last 24 hours</option>
+          <option value="0">Whole test</option>
+        </select>
+      </div>
+      <div class="legend" id="history-legend"></div>
+      <div class="plots" id="history"></div>
+      <details><summary>Show as a table</summary><div class="scroll"><table id="history-table"></table></div></details>
+      <p class="small muted">CPU: 100% is one full core. SSD: the hottest drive of the machine. Disk totals: what the drive under the database has read and written since the test started, so other programs on that drive count too. Data already in memory is not read again.</p>
     </section>
     <section class="card" id="blocks-card">
       <h2 id="blocks-title"></h2>
@@ -124,6 +147,11 @@ function duration(s) {
   if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`;
   return `${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
+}
+function bytes(n) {
+  if (n < 5e4) return n ? "under 0.1 MB" : "0";
+  const power = n >= 1e12 ? 1e12 : n >= 1e9 ? 1e9 : 1e6, unit = { 1e12: "TB", 1e9: "GB", 1e6: "MB" }[power];
+  return `${(n / power).toFixed(n / power >= 100 ? 0 : 1)} ${unit}`;
 }
 const plural = (n, word) => `${fmt.format(n)} ${word}${n === 1 ? "" : "s"}`;
 // Two runs of one machine in a test are told apart by their start time.
@@ -195,6 +223,9 @@ function machines() {
     if (run.rate > 0 && run.target > run.block) rows.push(["Time left", `about ${duration((run.target - run.block) / run.rate)}`]);
     if (run.cpu_limit != null && ["running", "silent"].includes(run.status)) rows.push(["CPU allowed", `${Math.round(run.cpu_limit)}% of a core`]);
     if (run.cpu_used != null && run.status === "running") rows.push(["CPU used", `${Math.round(run.cpu_used)}%`]);
+    if (run.cpu_temp != null && run.status === "running") rows.push(["CPU temperature", `${run.cpu_temp.toFixed(1)} °C`]);
+    if (run.disk_temp != null && run.status === "running") rows.push(["SSD temperature", `${run.disk_temp.toFixed(1)} °C`]);
+    if (run.disk_written != null) rows.push(["Disk writes, total", bytes(run.disk_written)], ["Disk reads, total", bytes(run.disk_read)]);
     if (run.file_bytes) rows.push(["Database size", `${(run.file_bytes / 2 ** 30).toFixed(2)} GiB`]);
     if (run.live) rows.push(["Entities", fmt.format(run.live)]);
     rows.push(["Platform", run.platform], ["golemdb version", run.golemdb.slice(0, 7)],
@@ -272,6 +303,83 @@ $("plot").addEventListener("pointermove", event => {
 });
 $("plot").addEventListener("pointerleave", () => { $("tip").hidden = true; $("cross")?.setAttribute("visibility", "hidden"); });
 
+const PLOTS = [
+  { key: "cpu_used", title: "CPU used by the test (%)", show: v => `${v.toFixed(0)}%`, zero: true },
+  { key: "cpu_temp", title: "CPU temperature (°C)", show: v => `${v.toFixed(1)} °C` },
+  { key: "disk_temp", title: "SSD temperature (°C)", show: v => `${v.toFixed(1)} °C` },
+  { key: "disk_written", title: "Disk writes, total", show: bytes, zero: true, bytes: true },
+  { key: "disk_read", title: "Disk reads, total", show: bytes, zero: true, bytes: true },
+];
+let past = null, pastAt = 0, pastKey = "";
+const clock = (t, span) => new Date(t * 1000).toLocaleString([], span > 86400 ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
+// The point nearest to a time, unless there is none close by.
+function nearest(points, t, reach) {
+  let best = null;
+  for (const p of points) if (!best || Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+  return best && Math.abs(best[0] - t) <= reach ? best[1] : null;
+}
+function historyPlot(spec) {
+  const box = el("div", { class: "plot" }), root = svg("svg", { role: "img", "aria-label": `${spec.title}, one line per machine` }), tip = el("div", { class: "tip", hidden: "" });
+  box.append(root, tip);
+  const outer = el("div", {}, el("h3", {}, spec.title), box);
+  const series = data.runs.map(run => past.runs.find(p => p.id === run.id)?.series[spec.key] ?? []);
+  const all = series.flat().map(p => p[1]);
+  if (!all.length) { box.replaceChildren(el("p", { class: "small muted" }, "Nothing recorded in this period.")); return outer; }
+  requestAnimationFrame(() => {
+    const W = box.clientWidth, H = 170, m = { left: 48, right: 12, top: 8, bottom: 24 };
+    let low = spec.zero ? 0 : Math.min(...all), high = Math.max(...all, spec.bytes ? 3e6 : spec.zero ? 1 : -Infinity);
+    if (!spec.zero && high - low < 8) { const pad = (8 - (high - low)) / 2; low -= pad; high += pad; }
+    const step = niceStep(high - low, 3);
+    low = Math.floor(low / step) * step; high = Math.ceil(high / step) * step;
+    const span = Math.max(1, past.to - past.from);
+    const x = t => m.left + (t - past.from) / span * (W - m.left - m.right), y = v => H - m.bottom - (v - low) / (high - low) * (H - m.top - m.bottom);
+    root.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    for (let i = 0; i <= Math.round((high - low) / step); i++) {
+      const v = low + i * step;
+      root.append(svg("line", { x1: m.left, x2: W - m.right, y1: y(v), y2: y(v), stroke: "var(--line)" }), svg("text", { x: m.left - 6, y: y(v) + 4, "text-anchor": "end" }, spec.bytes ? (v ? bytes(v).replace(".0 ", " ") : "0") : fmt.format(v)));
+    }
+    const ticks = W > 380 && span <= 86400 ? 4 : 2;
+    for (let i = 0; i <= ticks; i++) root.append(svg("text", { x: x(past.from + span * i / ticks), y: H - 6, "text-anchor": i === 0 ? "start" : i === ticks ? "end" : "middle" }, clock(past.from + span * i / ticks, span)));
+    series.forEach((points, i) => {
+      // A gap in the data is a gap in the line.
+      let d = "";
+      points.forEach((p, j) => { d += `${j && p[0] - points[j - 1][0] < 4 * past.step + 20 ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`; });
+      if (d) root.append(svg("path", { d, fill: "none", stroke: color(i), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      if (points.length) root.append(svg("circle", { cx: x(points.at(-1)[0]), cy: y(points.at(-1)[1]), r: 4, fill: color(i), stroke: "var(--surface)", "stroke-width": 2 }));
+    });
+    const cross = svg("line", { y1: m.top, y2: H - m.bottom, stroke: "var(--muted)", visibility: "hidden" });
+    root.append(cross);
+    box.addEventListener("pointermove", event => {
+      const px = event.clientX - box.getBoundingClientRect().left, t = Math.min(past.to, Math.max(past.from, past.from + (px - m.left) / (W - m.left - m.right) * span));
+      cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); cross.setAttribute("visibility", "visible"); tip.hidden = false;
+      tip.replaceChildren(el("div", { class: "muted" }, clock(t, span)), ...data.runs.map((r, i) => { const v = nearest(series[i], t, 2 * past.step + 10); return el("div", {}, dot(i), `${label(r)}: ${v === null ? "no data" : spec.show(v)}`); }));
+      tip.style.left = `${Math.max(0, x(t) + 12 + tip.offsetWidth > W ? x(t) - 12 - tip.offsetWidth : x(t) + 12)}px`; tip.style.top = "8px";
+    });
+    box.addEventListener("pointerleave", () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); });
+  });
+  return outer;
+}
+function drawHistory() {
+  if (!past || !data || $("history").matches(":hover")) return; // not under the pointer
+  $("history-legend").hidden = data.runs.length < 2;
+  $("history-legend").replaceChildren(...data.runs.map((run, i) => el("span", {}, dot(i), label(run))));
+  $("history").replaceChildren(...PLOTS.map(historyPlot));
+  const head = el("tr", {}, el("th", {}, "Time"), ...PLOTS.flatMap(p => data.runs.map(r => el("th", {}, `${p.title}, ${label(r)}`))));
+  const rows = Array.from({ length: 11 }, (_, i) => past.from + (past.to - past.from) * i / 10).map(t => el("tr", {}, el("td", {}, clock(t, past.to - past.from)), ...PLOTS.flatMap(p => data.runs.map(r => {
+    const v = nearest(past.runs.find(q => q.id === r.id)?.series[p.key] ?? [], t, 2 * past.step + 10);
+    return el("td", {}, v === null ? "" : p.show(v));
+  }))));
+  $("history-table").replaceChildren(head, ...rows);
+}
+async function history(test) {
+  const minutes = $("range").value, key = `${test} ${minutes}`;
+  if (key === pastKey && Date.now() - pastAt < (minutes === "30" ? 10000 : 60000)) return;
+  past = await get(`/api/history?name=${encodeURIComponent(test)}&minutes=${minutes}`);
+  pastKey = key; pastAt = Date.now();
+  drawHistory();
+}
+$("range").addEventListener("change", () => { $("range").blur(); refresh(); });
+
 function blocks() {
   $("blocks-card").hidden = !data.blocks.length;
   const bad = data.runs.some(firstDifference);
@@ -305,12 +413,13 @@ async function refresh() {
     data = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
     problem(null); $("content").hidden = false;
     verdict(); machines(); chart(); blocks();
+    await history(chosen);
     const first = data.runs[0];
     $("footer").textContent = `Seed ${first.seed}${first.hash ? `, ${first.hash}` : ""}, workload ${first.workload.slice(0, 12)}. Started ${new Date(first.started * 1000).toLocaleString()}. Updated ${new Date().toLocaleTimeString()}.`;
   } catch (error) { problem(`Cannot update: ${error.message}. Retrying.`); }
 }
 $("tests").addEventListener("change", () => { current = $("tests").value; location.hash = encodeURIComponent(current); $("tests").blur(); refresh(); });
-addEventListener("resize", () => data && chart());
+addEventListener("resize", () => { if (data) { chart(); drawHistory(); } });
 (async function loop() { await refresh(); setTimeout(loop, document.hidden ? 15000 : 3000); })();
 </script>
 </body>

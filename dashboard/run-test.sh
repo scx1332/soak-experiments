@@ -25,7 +25,7 @@ stop() { # at a low limit it would take minutes to stop
   kill $push 2>/dev/null; [[ -z $group ]] || echo max > "$group/cpu.max"; kill -TERM $loader 2>/dev/null
 }
 python3 "$(dirname "$0")/push.py" --url "$DASHBOARD_URL" --token-file "$DASHBOARD_TOKEN_FILE" \
-  --test "$test" --out "$out" "${options[@]}" & push=$!
+  --test "$test" --out "$out" --pid $loader --db "$db" "${options[@]}" & push=$!
 trap stop TERM INT
 wait $loader; code=$?
 while kill -0 $loader 2>/dev/null; do wait $loader; code=$?; done
