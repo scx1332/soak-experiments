@@ -5,7 +5,7 @@
 #
 # A test that ends while the drive is fine has failed or was stopped by hand:
 # it is left alone, also after a reboot, until it is started again
-# (`soak-keeper.sh start`).
+# (`soak-keeper.sh start`). `new` deletes the database and starts at block 0.
 set -uo pipefail
 # TEST RUN_AS DIR BINARY CONFIG DB OUT TOKEN URL DEVICE MOUNT
 . /etc/soak-keeper.conf
@@ -17,7 +17,7 @@ start_test() {
   systemd-run -p Delegate=cpu -p DelegateSubgroup=control -p KillMode=mixed -p TimeoutStopSec=300 -p Nice=10 \
     --collect --quiet --unit="$TEST" --uid="$RUN_AS" -p StandardOutput=append:"$DIR/run.log" -p StandardError=append:"$DIR/run.log" \
     --setenv=THROTTLE=1 --setenv=DASHBOARD_URL="$URL" --setenv=DASHBOARD_TOKEN_FILE="$TOKEN" \
-    "$DIR/run-test.sh" "$TEST" "$BINARY" "$CONFIG" "$DB" "$OUT" --resume && rm -f "$STATE/stopped" && say "test continued"
+    "$DIR/run-test.sh" "$TEST" "$BINARY" "$CONFIG" "$DB" "$OUT" "${1:---resume}" && rm -f "$STATE/stopped" && say "test continued"
 }
 
 mounted() { findmnt -n "$MOUNT" >/dev/null; }
@@ -83,5 +83,6 @@ keep() {
 case ${1:-} in
   keep) keep ;;
   start) mount_drive && start_test && systemctl start soak-keeper ;;
-  *) echo "usage: soak-keeper.sh keep | start" >&2; exit 1 ;;
+  new) mount_drive && start_test --fresh && systemctl start soak-keeper ;;
+  *) echo "usage: soak-keeper.sh keep | start | new" >&2; exit 1 ;;
 esac

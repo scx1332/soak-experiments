@@ -46,7 +46,7 @@ the bus. When the drive cannot be read for 30 seconds it reboots the machine (af
 without a new block, once an hour); after every boot it checks the file system (`e2fsck -p`), mounts the drive
 and continues the test with `--resume`. If the file system needs a check by hand it does nothing.
 A test that ends while the drive is fine has failed or was stopped by hand, and is left alone until
-`sudo soak-keeper.sh start`. Its log is `/var/lib/soak-keeper/log`.
+`sudo soak-keeper.sh start`; `new` starts over at block 0. Its log is `/var/lib/soak-keeper/log`.
 
 Settings, in `/etc/soak-keeper.conf`: `TEST RUN_AS DIR BINARY CONFIG DB OUT TOKEN URL DEVICE MOUNT`
 (`NAME=value` lines). Only `DB` belongs on the drive that can fail: keep `DIR` and `OUT` elsewhere,
