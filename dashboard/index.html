@@ -29,6 +29,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
 header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 16px; }
 h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
 h2 { font-size: 15px; margin: 0 0 12px; }
+a { color: inherit; }
 button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
 header.shared label, header.shared select, header.shared button { display: none; }
 select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; max-width: 100%; }
@@ -229,6 +230,11 @@ function status(run) {
   return el("span", { class: "status" }, mark, text);
 }
 
+// Our fork also has the commits of the original repository.
+const REPOSITORY = "https://github.com/scx1332/golemdb";
+const commit = hash => /^[0-9a-f]{7,40}$/.test(hash)
+  ? el("a", { href: `${REPOSITORY}/commit/${hash}`, target: "_blank", rel: "noopener noreferrer" }, hash.slice(0, 7)) : hash;
+
 function machines() {
   $("machines").replaceChildren(...data.runs.map((run, i) => {
     const card = el("div", { class: "card" });
@@ -251,7 +257,7 @@ function machines() {
     if (run.disk_written != null) rows.push(["Disk writes, total", bytes(run.disk_written)], ["Disk reads, total", bytes(run.disk_read)]);
     if (run.file_bytes) rows.push(["Database size", `${(run.file_bytes / 2 ** 30).toFixed(2)} GiB`]);
     if (run.live) rows.push(["Entities", fmt.format(run.live)]);
-    rows.push(["Platform", run.platform], ["golemdb version", run.golemdb.slice(0, 7)],
+    rows.push(["Platform", run.platform], ["golemdb version", commit(run.golemdb)],
       ["Page size", `${run.page_size} bytes`], ["Pruning window", run.pruning_window === "none" ? "off" : `${run.pruning_window} blocks`]);
     card.append(el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
     let match = "Reference: the others are compared with this run";
