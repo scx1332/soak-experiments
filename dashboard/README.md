@@ -22,6 +22,12 @@ first. The settings that decide the input must be the same (see `loader/README.m
 run"); runs of another workload are shown but not compared. The machine's name comes from its
 token. A run without data for 45 seconds is shown as silent.
 
+## Share a test without the login
+
+"Copy link without login" in the panel gives `/share/<id>`, with a random ID per test. Whoever has
+the link sees that test, live and read-only, and no other; error texts are left out. To make a link
+invalid, delete the test's row in the table `shares` of `metrics.sqlite`: the test gets a new ID.
+
 ## Keep all machines at the pace of the slowest
 
 With `THROTTLE=1`, `run-test.sh` puts the loader in a cgroup of its own and `push.py` limits that

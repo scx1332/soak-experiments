@@ -29,6 +29,8 @@ main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
 header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 16px; }
 h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
 h2 { font-size: 15px; margin: 0 0 12px; }
+button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+header.shared label, header.shared select, header.shared button { display: none; }
 select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; max-width: 100%; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
 .muted { color: var(--muted); }
@@ -82,6 +84,7 @@ details { margin-top: 12px; font-size: 13px; } summary { cursor: pointer; color:
     <h1>golemdb long-running test</h1>
     <label class="small muted" for="tests">Test</label>
     <select id="tests"></select>
+    <button id="share" type="button" title="Anyone with the link can see this test, and only this one">Copy link without login</button>
   </header>
   <p id="problem" class="card" role="alert" hidden></p>
   <div id="content" hidden>
@@ -135,6 +138,10 @@ const fmt = new Intl.NumberFormat("en-US"), compact = new Intl.NumberFormat("en-
 const COLORS = 8;
 const LABEL = { input: "input", state_root: "state root", index_root: "index root", content: "stored data" };
 let current = decodeURIComponent(location.hash.slice(1)), data = null;
+// Opened with a link to one test, /share/<id>, without a login.
+const SHARED = location.pathname.match(/^\/share\/[0-9a-f]{32}$/)?.[0];
+if (SHARED) document.querySelector("header").className = "shared";
+let shareLink = "";
 
 function el(tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
@@ -394,7 +401,7 @@ async function history(test) {
   const minutes = $("range").value, key = `${test} ${minutes}`, ticket = ++asked;
   if (key !== pastKey || Date.now() - pastAt >= (minutes === "30" ? 10000 : 60000)) {
     if (key !== pastKey) $("history").style.opacity = 0.4;
-    const answer = await get(`/api/history?name=${encodeURIComponent(test)}&minutes=${minutes}`);
+    const answer = await get(SHARED ? `${SHARED}/api/history?minutes=${minutes}` : `/api/history?name=${encodeURIComponent(test)}&minutes=${minutes}`);
     if (ticket !== asked) return; // something else was chosen meanwhile
     past = answer; pastKey = key; pastAt = Date.now();
     drawHistory();
@@ -468,6 +475,11 @@ let refreshes = 0;
 async function refresh() {
   const ticket = ++refreshes;
   try {
+    if (SHARED) {
+      const answer = await get(`${SHARED}/api/test`);
+      if (ticket === refreshes) await show(answer);
+      return;
+    }
     const tests = await get("/api/tests");
     if (ticket !== refreshes) return;
     if (!tests.length) { $("content").hidden = true; problem("No test has sent data yet."); return; }
@@ -476,16 +488,26 @@ async function refresh() {
       $("tests").replaceChildren(...tests.map(t => el("option", { value: t.name }, `${t.name}${t.running ? " (running)" : ""}`)));
       $("tests").value = chosen;
     }
+    shareLink = `${location.origin}/share/${tests.find(t => t.name === chosen).uid}`;
     const answer = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
     if (ticket !== refreshes) return;
-    data = answer;
-    problem(null); $("content").hidden = false;
-    verdict(); machines(); chart(); storage(); blocks();
-    await history(chosen);
-    const first = data.runs[0];
-    $("footer").textContent = `Seed ${first.seed}${first.hash ? `, ${first.hash}` : ""}, workload ${first.workload.slice(0, 12)}. Started ${new Date(first.started * 1000).toLocaleString()}. Updated ${new Date().toLocaleTimeString()}.`;
+    await show(answer);
   } catch (error) { problem(`Cannot update: ${error.message}. Retrying.`); }
 }
+async function show(answer) {
+  data = answer;
+  problem(null); $("content").hidden = false;
+  verdict(); machines(); chart(); storage(); blocks();
+  await history(data.name);
+  const first = data.runs[0];
+  $("footer").textContent = `Seed ${first.seed}${first.hash ? `, ${first.hash}` : ""}, workload ${first.workload.slice(0, 12)}. Started ${new Date(first.started * 1000).toLocaleString()}. Updated ${new Date().toLocaleTimeString()}.`;
+}
+$("share").addEventListener("click", async () => {
+  if (!shareLink) return;
+  try { await navigator.clipboard.writeText(shareLink); $("share").textContent = "Copied"; }
+  catch { prompt("Link without login", shareLink); }
+  setTimeout(() => { $("share").textContent = "Copy link without login"; }, 2000);
+});
 $("tests").addEventListener("change", () => { current = $("tests").value; location.hash = encodeURIComponent(current); $("tests").blur(); refresh(); });
 addEventListener("resize", () => { if (data) { chart(); drawHistory(); } });
 (async function loop() { await refresh(); setTimeout(loop, document.hidden ? 15000 : 3000); })();

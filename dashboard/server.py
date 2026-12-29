@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SHARE = re.compile(r"/share/([0-9a-f]{32})(?:/api/(test|history))?")
 HEX = re.compile(r"(?:[0-9a-f]{2})*")
 MAGIC = "# golemdb-soak-trace 1"
 COLUMNS = ("input", "state_root", "index_root", "content")
@@ -316,12 +317,22 @@ class Metrics:
                 since INTEGER, entries INTEGER, depth INTEGER, pages INTEGER NOT NULL,
                 PRIMARY KEY (run, block, part)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS shares (test TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE);
         """)
         have = {row[1] for row in self.db.execute("PRAGMA table_info(samples)")}
         for name, kind in self.ADDED.items():
             if name not in have:
                 self.db.execute(f"ALTER TABLE samples ADD COLUMN {name} {kind}")
         self.due = {}
+
+    def share(self, test):
+        """The random ID in the test's link that needs no login."""
+        self.db.execute("INSERT OR IGNORE INTO shares VALUES (?, ?)", (test, secrets.token_hex(16)))
+        return self.db.execute("SELECT uid FROM shares WHERE test = ?", (test,)).fetchone()[0]
+
+    def shared(self, uid):
+        row = self.db.execute("SELECT test FROM shares WHERE uid = ?", (uid,)).fetchone()
+        return row and row[0]
 
     def save(self, test, view, reference):
         """Brings the run's own row up to date."""
@@ -593,6 +604,7 @@ class Store:
             tests = [
                 {
                     "name": name,
+                    "uid": self.metrics.share(name),
                     "started": max(r.started for r in runs.values()) / 1000,
                     "running": any(r.view()["status"] == "running" for r in runs.values()),
                 }
@@ -600,6 +612,13 @@ class Store:
                 if runs
             ]
         return sorted(tests, key=lambda t: -t["started"])
+
+    def shared(self, uid):
+        with self.lock:
+            name = self.metrics.shared(uid)
+            if not self.tests.get(name):
+                raise Refused(404, "no such test")
+            return name
 
     def test(self, name):
         with self.lock:
@@ -640,8 +659,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/":
-            return self.reply(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+            return self.page()
+        if match := SHARE.fullmatch(url.path):
+            return self.do_share(*match.groups(), url)
         self.answer(lambda: self.read(url))
+
+    def page(self):
+        self.reply(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+
+    def do_share(self, uid, what, url):
+        """One test for anyone who has its link: nginx asks for no login here,
+        so nothing may be shown that does not belong to this test."""
+        try:
+            name = self.store.shared(uid)
+        except Refused as refused:
+            return self.reply(refused.status, b"This link is not valid.\n", "text/plain; charset=utf-8")
+        if what is None:
+            return self.page()
+        if what == "history":
+            minutes = parse_qs(url.query).get("minutes", ["0"])[0]
+            return self.answer(lambda: self.store.history(name, minutes))
+        test = self.store.test(name)
+        for run in test["runs"]:
+            run["error"] = None  # can hold paths of the machine
+        self.answer(lambda: test)
 
     def read(self, url):
         if url.path == "/api/tests":
