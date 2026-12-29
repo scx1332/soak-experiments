@@ -326,7 +326,7 @@ const PLOTS = [
   { key: "disk_written", title: "Disk writes, total", show: bytes, zero: true, bytes: true },
   { key: "disk_read", title: "Disk reads, total", show: bytes, zero: true, bytes: true },
 ];
-let past = null, pastAt = 0, pastKey = "";
+let past = null, pastAt = 0, pastKey = "", drawnKey = "", asked = 0;
 const clock = (t, span) => new Date(t * 1000).toLocaleString([], span > 86400 ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
 // The point nearest to a time, unless there is none close by.
 function nearest(points, t, reach) {
@@ -334,7 +334,7 @@ function nearest(points, t, reach) {
   for (const p of points) if (!best || Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
   return best && Math.abs(best[0] - t) <= reach ? best[1] : null;
 }
-function historyPlot(spec) {
+function historyPlot(spec, past) {
   const box = el("div", { class: "plot" }), root = svg("svg", { role: "img", "aria-label": `${spec.title}, one line per machine` }), tip = el("div", { class: "tip", hidden: "" });
   box.append(root, tip);
   const outer = el("div", {}, el("h3", {}, spec.title), box);
@@ -376,10 +376,13 @@ function historyPlot(spec) {
   return outer;
 }
 function drawHistory() {
-  if (!past || !data || $("history").matches(":hover")) return; // not under the pointer
+  if (!past || !data) return;
+  // New values wait while the mouse reads a chart; another period or test does not.
+  if (pastKey === drawnKey && matchMedia("(hover: hover)").matches && $("history").matches(":hover")) return;
+  drawnKey = pastKey;
   $("history-legend").hidden = data.runs.length < 2;
   $("history-legend").replaceChildren(...data.runs.map((run, i) => el("span", {}, dot(i), label(run))));
-  $("history").replaceChildren(...PLOTS.map(historyPlot));
+  $("history").replaceChildren(...PLOTS.map(spec => historyPlot(spec, past)));
   const head = el("tr", {}, el("th", {}, "Time"), ...PLOTS.flatMap(p => data.runs.map(r => el("th", {}, `${p.title}, ${label(r)}`))));
   const rows = Array.from({ length: 11 }, (_, i) => past.from + (past.to - past.from) * i / 10).map(t => el("tr", {}, el("td", {}, clock(t, past.to - past.from)), ...PLOTS.flatMap(p => data.runs.map(r => {
     const v = nearest(past.runs.find(q => q.id === r.id)?.series[p.key] ?? [], t, 2 * past.step + 10);
@@ -388,13 +391,21 @@ function drawHistory() {
   $("history-table").replaceChildren(head, ...rows);
 }
 async function history(test) {
-  const minutes = $("range").value, key = `${test} ${minutes}`;
-  if (key === pastKey && Date.now() - pastAt < (minutes === "30" ? 10000 : 60000)) return;
-  past = await get(`/api/history?name=${encodeURIComponent(test)}&minutes=${minutes}`);
-  pastKey = key; pastAt = Date.now();
-  drawHistory();
+  const minutes = $("range").value, key = `${test} ${minutes}`, ticket = ++asked;
+  if (key !== pastKey || Date.now() - pastAt >= (minutes === "30" ? 10000 : 60000)) {
+    if (key !== pastKey) $("history").style.opacity = 0.4;
+    const answer = await get(`/api/history?name=${encodeURIComponent(test)}&minutes=${minutes}`);
+    if (ticket !== asked) return; // something else was chosen meanwhile
+    past = answer; pastKey = key; pastAt = Date.now();
+    drawHistory();
+  }
+  $("history").style.opacity = "";
 }
-$("range").addEventListener("change", () => { $("range").blur(); refresh(); });
+$("range").addEventListener("change", async () => {
+  $("range").blur();
+  if (!data) return;
+  try { await history(data.name); } catch (error) { problem(`Cannot update: ${error.message}. Retrying.`); }
+});
 
 function blocks() {
   $("blocks-card").hidden = !data.blocks.length;
@@ -453,16 +464,21 @@ async function get(path) {
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
   return response.json();
 }
+let refreshes = 0;
 async function refresh() {
+  const ticket = ++refreshes;
   try {
     const tests = await get("/api/tests");
+    if (ticket !== refreshes) return;
     if (!tests.length) { $("content").hidden = true; problem("No test has sent data yet."); return; }
     const chosen = tests.some(t => t.name === current) ? current : tests[0].name;
     if (document.activeElement !== $("tests")) {
       $("tests").replaceChildren(...tests.map(t => el("option", { value: t.name }, `${t.name}${t.running ? " (running)" : ""}`)));
       $("tests").value = chosen;
     }
-    data = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
+    const answer = await get(`/api/test?name=${encodeURIComponent(chosen)}`);
+    if (ticket !== refreshes) return;
+    data = answer;
     problem(null); $("content").hidden = false;
     verdict(); machines(); chart(); storage(); blocks();
     await history(chosen);
