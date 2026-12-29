@@ -2,7 +2,7 @@
 """The soak dashboard: accepts traces from running tests and shows whether every
 machine reaches the same state. Standard library only. See README.md.
 
-  server.py serve --data DIR --tokens FILE [--port 8099]
+  server.py serve --data DIR --tokens FILE [--socket FILE | --port 8099]
   server.py new-token NAME      print a token and the line for the tokens file
 """
 
@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -706,6 +707,18 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class SocketServer(ThreadingHTTPServer):
+    """Listens on a socket file, so that the container needs no network."""
+
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        Path(self.server_address).unlink(missing_ok=True)
+        self.socket.bind(self.server_address)
+        os.chmod(self.server_address, 0o660)  # its directory decides the group
+        self.server_name, self.server_port = "dashboard", 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -713,6 +726,7 @@ def main():
     serve.add_argument("--data", type=Path, required=True)
     serve.add_argument("--tokens", required=True)
     serve.add_argument("--port", type=int, default=8099)
+    serve.add_argument("--socket", help="listen on this socket file instead of a port")
     commands.add_parser("new-token").add_argument("name")
     args = parser.parse_args()
     if args.command == "new-token":
@@ -724,8 +738,11 @@ def main():
         return
     args.data.mkdir(parents=True, exist_ok=True)
     Handler.tokens, Handler.store = load_tokens(args.tokens), Store(args.data)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"listening on 127.0.0.1:{args.port}", flush=True)
+    if args.socket:
+        server = SocketServer(args.socket, Handler)
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"listening on {args.socket or f'127.0.0.1:{args.port}'}", flush=True)
     server.serve_forever()
 
 

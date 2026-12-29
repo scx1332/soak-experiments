@@ -4,7 +4,7 @@ Shows, while a test runs, how far every machine is and whether all of them reach
 state. The panel is read-only and behind a login. Tests send their data to it with a token.
 
 - `server.py`: receives traces, compares them block by block, serves the panel (`index.html`).
-  Python standard library only. Listens on 127.0.0.1 behind nginx.
+  Python standard library only. Runs in a container behind nginx.
 - `push.py`: runs next to a test and sends its `trace.csv` and progress. The test does not depend
   on it: without a connection it retries, and the server tells it where to continue.
   With `--cgroup` it also limits the test's CPU time (below).
@@ -83,18 +83,26 @@ sudo sqlite3 -readonly /var/lib/soak-dashboard/metrics.sqlite 'SELECT test, mach
 Needs a host name with a certificate; replace `dashboard.example.org` in `nginx.conf`.
 
 ```sh
-sudo install -d /opt/soak-dashboard /etc/soak-dashboard
-sudo install -m 644 server.py index.html /opt/soak-dashboard/
+sudo install -d -o 64731 -g 64731 -m 750 /var/lib/soak-dashboard
+sudo install -d -o 64731 -g www-data -m 2750 /var/lib/soak-dashboard-socket
+sudo install -d /etc/soak-dashboard
 python3 server.py new-token <machine>     # the token, then its line for the tokens file
-sudoedit /etc/soak-dashboard/tokens       # one "<machine> <sha256>" line each; chmod 600
+sudoedit /etc/soak-dashboard/tokens       # one "<machine> <sha256>" line each
+sudo chown root:64731 /etc/soak-dashboard/tokens && sudo chmod 640 /etc/soak-dashboard/tokens
 echo "user:$(openssl passwd -6)" | sudo tee /etc/nginx/soak-dashboard.htpasswd
-sudo install -m 644 soak-dashboard.service /etc/systemd/system/
-sudo systemctl enable --now soak-dashboard
+docker compose up -d --build              # also after a change to server.py or index.html
 ```
 
-The panel's login is checked by nginx, tokens by the dashboard; it stores only their hashes. After
-a change to the tokens file: `sudo systemctl restart soak-dashboard`. Senders continue by
+The container (`compose.yaml`) has no network: nginx reaches it through the socket file in
+`/var/lib/soak-dashboard-socket`, which only the group `www-data` can open. It runs as user 64731
+without capabilities, on a read-only file system, with limits on memory, CPU and processes. It can
+write only its data and the socket, and sees nothing else of the machine. Docker starts it at boot.
+
+The panel's login is checked by nginx, tokens by the dashboard; it stores only their hashes. nginx
+answers a wrong password after 2 seconds and takes 10 panel requests at a time per address, so a
+password that is easy to type (a few random words) is enough. The tokens have no such limit and
+are long. After a change to the tokens file: `docker restart soak-dashboard`. Senders continue by
 themselves.
 
 Data is in `/var/lib/soak-dashboard/<test>/<machine>@<start>/`. To remove a test, delete its
-directory and restart the service; its history stays in `metrics.sqlite`. In memory a run takes 80 bytes per block.
+directory and restart the container; its history stays in `metrics.sqlite`. In memory a run takes 80 bytes per block.

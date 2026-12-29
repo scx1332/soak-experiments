@@ -1,0 +1,28 @@
+# The dashboard without any network: nginx reaches it through a socket file.
+name: soak-dashboard
+services:
+  dashboard:
+    build: .
+    image: soak-dashboard:local
+    container_name: soak-dashboard
+    restart: always
+    init: true
+    network_mode: none
+    read_only: true
+    user: "64731:64731"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ipc: private
+    pids_limit: 128
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2
+    volumes:
+      - { type: bind, source: /var/lib/soak-dashboard, target: /data, bind: { create_host_path: false } }
+      - { type: bind, source: /var/lib/soak-dashboard-socket, target: /socket, bind: { create_host_path: false } }
+      - { type: bind, source: /etc/soak-dashboard/tokens, target: /run/secrets/tokens, read_only: true, bind: { create_host_path: false } }
+    healthcheck:
+      test: [CMD, python3, -I, -c, "import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect('/socket/http.sock'); s.sendall(b'GET /api/tests HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(64)"]
+      interval: 30s
+      timeout: 10s
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "3" } }
