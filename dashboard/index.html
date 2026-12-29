@@ -237,7 +237,7 @@ function machines() {
     if (run.rate) rows.push(["Speed", `${run.rate.toFixed(1)} blocks/s`]);
     else if (run.average) rows.push(["Average speed", `${run.average.toFixed(1)} blocks/s`]);
     if (run.rate > 0 && run.target > run.block) rows.push(["Time left", `about ${duration((run.target - run.block) / run.rate)}`]);
-    if (run.cpu_limit != null && ["running", "silent"].includes(run.status)) rows.push(["CPU allowed", `${Math.round(run.cpu_limit)}% of a core`]);
+    if (run.cpu_limit != null && ["running", "silent"].includes(run.status)) rows.push(["CPU allowed", run.cpu_limit === 0 ? "paused: waiting for the slowest" : `${Math.round(run.cpu_limit)}% of a core`]);
     if (run.cpu_used != null && run.status === "running") rows.push(["CPU used", `${Math.round(run.cpu_used)}%`]);
     if (run.cpu_temp != null && run.status === "running") rows.push(["CPU temperature", `${run.cpu_temp.toFixed(1)} °C`]);
     if (run.disk_temp != null && run.status === "running") rows.push(["SSD temperature", `${run.disk_temp.toFixed(1)} °C`]);

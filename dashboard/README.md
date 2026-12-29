@@ -36,8 +36,9 @@ sudo systemd-run --unit=soak --uid=$USER -p Delegate=cpu -p DelegateSubgroup=con
 
 Every second the server answers how many blocks a run is ahead of the slowest one of the test.
 The slowest gets 100 % of a core (no limit); the others get the share that keeps them about 2
-blocks ahead, and 1 % from 5 blocks on (`--ahead`). Runs that ended, or sent nothing for 45
-seconds, are not waited for. Without a connection the last limit stays. Set `blocks_per_second = 0`.
+blocks ahead. At 5 blocks ahead (`--ahead`) a run is frozen (`cgroup.freeze`) until the slowest gets
+further, without a time limit: also if that machine failed, stopped or went silent. To let a test go
+on without a machine, start it without `THROTTLE=1`. Without a connection the last limit stays. Set `blocks_per_second = 0`.
 
 ## Continue after a drive drops out
 

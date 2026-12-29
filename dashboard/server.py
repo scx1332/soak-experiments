@@ -175,10 +175,6 @@ class Run:
         out["content"] = self.content.get(block, "")
         return out
 
-    def going(self):
-        running = self.meta["summary"].get("status", "running") == "running"
-        return running and time.time() - self.meta["seen"] <= STALE
-
     def view(self):
         summary, now = self.meta["summary"], time.time()
         status = summary.get("status", "running")
@@ -527,14 +523,15 @@ class Store:
         return self.storage[test]
 
     def ahead(self, test, run):
-        """Blocks between this run and the slowest one still going. Runs that
-        ended, went silent or run another workload are not waited for."""
-        going = [
-            max(r.last, 0)
-            for r in self.tests[test].values()
-            if r.header.get("workload") == run.header.get("workload") and r.going()
-        ]
-        return max(run.last, 0) - min(going, default=max(run.last, 0))
+        """Blocks between this run and the slowest machine of the test. It is
+        waited for without an end, also if it failed, stopped or went silent:
+        blocks nobody compares are of no use. Only the newest run of a machine
+        counts, and only runs of the same workload."""
+        newest = {}
+        for r in sorted(self.tests[test].values(), key=lambda r: r.started):
+            if r.header.get("workload") == run.header.get("workload"):
+                newest[r.machine] = max(r.last, 0)
+        return max(run.last, 0) - min(newest.values(), default=max(run.last, 0))
 
     def ingest(self, machine, body):
         test, started, offset = (body.get(k) for k in ("test", "started", "offset"))

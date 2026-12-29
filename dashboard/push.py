@@ -15,6 +15,7 @@ started again at any time: the server says where to continue.
 import argparse
 import json
 import os
+import signal
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +31,8 @@ class Throttle:
     """Limits a cgroup's CPU time, in % of one core. 100 means no limit.
 
     The slowest run is 0 blocks ahead, so its limit rises to 100 and stays
-    there. A faster one settles at the limit that keeps it TARGET ahead.
+    there. A faster one settles at the limit that keeps it TARGET ahead. At
+    `most` blocks ahead it is frozen until the slowest one gets further.
     """
 
     LOWEST, TARGET = 1, 2
@@ -45,14 +47,15 @@ class Throttle:
         error = self.TARGET - ahead
         if ahead < self.most:  # while stopped, the base must not run away
             self.base = min(100.0, max(self.LOWEST, self.base + 1.5 * error * min(seconds, 5)))
-        limit = self.base + 10 * error if ahead < self.most else self.LOWEST
-        self.set(min(100.0, max(self.LOWEST, limit)))
+        limit = min(100.0, max(self.LOWEST, self.base + 10 * error))
+        self.set(limit if ahead < self.most else 0)
 
     def set(self, limit):
         self.limit = limit
-        quota = "max" if limit >= 100 else int(limit * PERIOD / 100)
+        quota = "max" if limit >= 100 else int(max(limit, self.LOWEST) * PERIOD / 100)
         try:
             (self.cgroup / "cpu.max").write_text(f"{quota} {PERIOD}")
+            (self.cgroup / "cgroup.freeze").write_text("0" if limit else "1")
         except OSError as error:
             print(f"cannot set the CPU limit: {error}", flush=True)
 
@@ -251,6 +254,13 @@ def main():
     parser.add_argument("--ahead", type=int, default=5, help="blocks ahead at which it stops")
     args = parser.parse_args()
     throttle = Throttle(args.cgroup, args.ahead) if args.cgroup else None
+    if throttle:
+
+        def stop(*_):
+            throttle.set(100)  # a frozen test could not end
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, stop)
     updated = time.monotonic()
     disk = storage = None
     token = args.token_file.read_text().strip()
