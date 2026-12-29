@@ -42,8 +42,8 @@ seconds, are not waited for. Without a connection the last limit stays. Set `blo
 ## Continue after a drive drops out
 
 `soak-keeper.sh` (root, `soak-keeper.service`) is for a machine whose database drive can drop off
-the bus. When the drive cannot be read for 30 seconds it reboots the machine, at most 3 times an
-hour and 8 times a day; after every boot it checks the file system (`e2fsck -p`), mounts the drive
+the bus. When the drive cannot be read for 30 seconds it reboots the machine (after 3 reboots
+without a new block, once an hour); after every boot it checks the file system (`e2fsck -p`), mounts the drive
 and continues the test with `--resume`. If the file system needs a check by hand it does nothing.
 A test that ends while the drive is fine has failed or was stopped by hand, and is left alone until
 `sudo soak-keeper.sh start`. Its log is `/var/lib/soak-keeper/log`.
